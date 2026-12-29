@@ -369,21 +369,38 @@ export class CopilotSdkBridge {
       this.extensionSDK &&
       this.backendBaseUrl
     ) {
-      const proxyHeaders = {
-        ...headers,
-        'X-Copilot-Secret': this.extensionSDK.createSecretKeyTag('copilot_shared_secret'),
-      };
+      const proxyHeaders = { ...headers };
       if (this.googleIdToken) {
+        // Cloud Run Direct IAP validates this Bearer ID token and sets X-Goog-Authenticated-User-Email.
+        // Omit createSecretKeyTag when using IAP Bearer auth so Looker's external_api_proxy works in
+        // BOTH Dev Mode and Production (secret key tags require a deployed production manifest!).
         proxyHeaders.Authorization = `Bearer ${this.googleIdToken}`;
+      } else {
+        proxyHeaders['X-Copilot-Secret'] = this.extensionSDK.createSecretKeyTag('copilot_shared_secret');
       }
       if (this.lookerSessionId) {
         proxyHeaders['X-Copilot-Looker-Session'] = this.lookerSessionId;
       }
-      const resp = await this.extensionSDK.serverProxy(`${this.backendBaseUrl}${path}`, {
-        method,
-        headers: proxyHeaders,
-        body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
-      });
+      let resp;
+      try {
+        resp = await this.extensionSDK.serverProxy(`${this.backendBaseUrl}${path}`, {
+          method,
+          headers: proxyHeaders,
+          body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
+        });
+      } catch (proxyErr) {
+        // Fallback: if Looker's internal external_api_proxy returns 404 (e.g., extension only in Dev Mode
+        // or proxy disabled), retry through Looker host `fetchProxy` with Bearer ID token (zero cookies!).
+        if (this.googleIdToken && typeof this.extensionSDK.fetchProxy === 'function') {
+          resp = await this.extensionSDK.fetchProxy(`${this.backendBaseUrl}${path}`, {
+            method,
+            headers: proxyHeaders,
+            body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
+          });
+        } else {
+          throw proxyErr;
+        }
+      }
       const rawBody = resp.body;
       let data = {};
       let isNonJson = false;

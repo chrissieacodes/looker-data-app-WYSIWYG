@@ -103,7 +103,26 @@ export class DataAppCopilot extends HTMLElement {
       pickElementMode: false,
       pickedElement: null, // { kind: 'custom'|'series'|'standard', selector, groupSelector, useGroup, inShadow, label, isSvg, colors, seriesIndex }
       clipboard: null, // { slug, selector, cutData? }
-      sidebarTab: 'agent', // 'agent' | 'data' | 'format' | 'templates'
+      sidebarTab: 'agent', // 'agent' | 'data' | 'format' | 'queries' | 'templates'
+      panelDocks: {
+        agent: 'right',
+        data: 'right',
+        format: 'right',
+        queries: 'right',
+        templates: 'right',
+      },
+      activeEdgeTab: {
+        left: '',
+        right: 'agent',
+        top: '',
+        bottom: '',
+      },
+      edgeCollapsed: {
+        left: false,
+        right: false,
+        top: false,
+        bottom: false,
+      },
       undockedTabs: {}, // { [tabId]: { x, y, w, h, z } }
       undockTopZ: 520,
       formatSubTab: 'setup', // 'setup' (Chart Type / X-Y Data) | 'style' (Colors / Legend / Axes / Shape)
@@ -424,7 +443,7 @@ export class DataAppCopilot extends HTMLElement {
       db.selectedMeasures = [];
       db.selectedExplore = targetExplore;
     }
-    if (this.state.sidebarTab === 'data') {
+    if (this._isPanelVisible('data')) {
       if (!db.modelSchemas[tile.model]) {
         await this.loadModelSchema(tile.model, targetExplore);
       } else {
@@ -444,7 +463,7 @@ export class DataAppCopilot extends HTMLElement {
     this.state.frameVersion = Date.now();
     this.state.queriesPanel = { search: '', sqlByKey: {}, sqlLoadingKey: '', previewByKey: {}, previewLoadingKey: '' };
     this._initDataSourcesForApp(app);
-    if (this.state.sidebarTab === 'data' && this.state.dataBuilder.activeModel) {
+    if (this._isPanelVisible('data') && this.state.dataBuilder.activeModel) {
       this.loadModelSchema(this.state.dataBuilder.activeModel, '');
     }
     if (doRender) this.render();
@@ -479,8 +498,8 @@ export class DataAppCopilot extends HTMLElement {
   }
 
   async openDataTab(keepFloating = false) {
-    if (!keepFloating && !this.state.undockedTabs?.data) {
-      this.state.sidebarTab = 'data';
+    if (!keepFloating) {
+      this.focusPanel('data', false);
     }
     const db = this.state.dataBuilder;
     if (this.state.selectedTile?.model) {
@@ -523,7 +542,7 @@ export class DataAppCopilot extends HTMLElement {
       ? ` using fields [${fields.join(', ')}]`
       : ' using the most relevant verified fields from that explore';
 
-    this.state.sidebarTab = 'agent';
+    this.focusPanel('agent', false);
     this.render();
     await this.sendChatMessage(
       `Inspect the Looker Custom Visualization "${viz.label}" (id: "${viz.id}") with \`inspect_looker_custom_viz\` to read its LookML manifest and options, then build a clean, self-contained Data App visualization${titleHint} inspired by it on this canvas using LookML model "${model}"${
@@ -739,10 +758,8 @@ export class DataAppCopilot extends HTMLElement {
     const vtype = chartType || tile?.type || db.vizType || 'column';
     const tabHint = this.state.activeCanvasTab ? ` on the "${this.state.activeCanvasTab}" tab` : '';
 
-    // Make sure Agent pane is visible (either in sidebar or undocked)
-    if (!(this.state.undockedTabs || []).includes('agent')) {
-      this.state.sidebarTab = 'agent';
-    }
+    // Make sure Agent pane is visible (docked on any edge or floating)
+    this.focusPanel('agent', false);
     this.render();
 
     const prompt = tileId
@@ -1103,8 +1120,8 @@ export class DataAppCopilot extends HTMLElement {
       const nextSelId = this.state.selectedTile?.id || null;
       const nextPartKey = this.state.clickedPart?.key || '';
       const nextComp = JSON.stringify(this.state.selectedTile?.computedColors || {});
-      const formatVisible = this.state.sidebarTab === 'format' || Boolean(this.state.undockedTabs?.format);
-      const dataVisible = this.state.sidebarTab === 'data' || Boolean(this.state.undockedTabs?.data);
+      const formatVisible = this._isPanelVisible('format');
+      const dataVisible = this._isPanelVisible('data');
       if (this.state.selectedTile && (nextSelId !== prevSelId || nextPartKey !== prevPartKey || nextComp !== prevComp)) {
         if (nextSelId !== prevSelId) this.syncDataTabToTile(this.state.selectedTile);
         if (formatVisible) this.render();
@@ -1174,8 +1191,7 @@ export class DataAppCopilot extends HTMLElement {
         this.state.clickedPart = null;
       }
       this.state.formatSubTab = 'style';
-      if (this.state.undockedTabs?.format) this.bringFloatToFront('format');
-      else this.state.sidebarTab = 'format';
+      this.focusPanel('format', false);
       this.render();
       if (pk?.label) this.showToast(`Picked ${pk.label}`, 'info');
       return;
@@ -1432,7 +1448,7 @@ export class DataAppCopilot extends HTMLElement {
         selector: this.state.selectedTile,
       });
       this.state.templates = res.templates || [];
-      this.state.sidebarTab = 'templates';
+      this.focusPanel('templates', false);
       this.render();
       this.showToast(`Saved "${tplName}" to My Templates`, 'success');
     } catch (err) {
@@ -1444,7 +1460,7 @@ export class DataAppCopilot extends HTMLElement {
     const tpl = this.state.templates.find((t) => t.id === templateId);
     if (!tpl || !this.state.currentSlug) return;
     if (viaAgent) {
-      this.state.sidebarTab = 'agent';
+      this.focusPanel('agent', false);
       this.render();
       await this.sendChatMessage(
         `Insert my saved personal template "${tpl.name}" (id: ${tpl.id}) into this Data App and adapt its LookML fields to match this app's model and explore.`
@@ -1627,7 +1643,7 @@ export class DataAppCopilot extends HTMLElement {
       this.state.appTemplates = res.templates || [];
       this.state.templateSubTab = 'apps';
       this.state.modal = null;
-      if (!this.state.undockedTabs?.templates) this.state.sidebarTab = 'templates';
+      this.focusPanel('templates', false);
       this.showToast(`Saved "${cleanName}" to App Template Library (design & prompt only)`, 'success');
     } catch (err) {
       this.showToast(err.message, 'error');
@@ -1699,7 +1715,7 @@ export class DataAppCopilot extends HTMLElement {
       this._initDataSourcesForApp(res.app);
       if (customizeWithGemini) {
         this.setWorkspaceView('canvas');
-        if (!this.state.undockedTabs?.agent) this.state.sidebarTab = 'agent';
+        this.focusPanel('agent', false);
         this.render();
         this.reloadFrame();
         const promptHint = tpl.prompt ? ` Follow this template design brief: ${tpl.prompt}` : '';
@@ -1816,7 +1832,7 @@ export class DataAppCopilot extends HTMLElement {
       this.state.editMode = true;
       this.state.modal = null;
       this.state.workspaceView = 'canvas';
-      this.state.sidebarTab = 'data';
+      this.focusPanel('data', false);
       this.state.frameVersion = Date.now();
       this._mountedFrameKey = '';
       this._initDataSourcesForApp(res.app);
@@ -2419,40 +2435,226 @@ export class DataAppCopilot extends HTMLElement {
     if (subbar) subbar.style.display = 'none';
   }
 
-  undockTab(tabId) {
+  _panelDockOf(tabId) {
+    if (this.state.undockedTabs?.[tabId]) return 'float';
+    return this.state.panelDocks?.[tabId] || 'right';
+  }
+
+  _tabsOnEdge(edge) {
+    const allTabs = ['agent', 'data', 'format', 'queries', 'templates'];
+    return allTabs.filter((t) => this._panelDockOf(t) === edge);
+  }
+
+  _isPanelVisible(tabId) {
+    const loc = this._panelDockOf(tabId);
+    if (loc === 'float') return true;
+    if (this.state.edgeCollapsed?.[loc]) return false;
+    const edgeTabs = this._tabsOnEdge(loc);
+    const act = this.state.activeEdgeTab?.[loc];
+    const effective = edgeTabs.includes(act) ? act : edgeTabs[0] || '';
+    return effective === tabId;
+  }
+
+  focusPanel(tabId, doRender = true) {
     if (!tabId) return;
-    const undocked = { ...(this.state.undockedTabs || {}) };
-    if (undocked[tabId]) {
-      this.dockTab(tabId);
+    const loc = this._panelDockOf(tabId);
+    if (loc === 'float') {
+      this.bringFloatToFront(tabId);
+    } else {
+      this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [loc]: tabId };
+      this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [loc]: false };
+      this.state.sidebarTab = tabId;
+    }
+    if (doRender) this.render();
+  }
+
+  toggleEdgeCollapse(edge = 'right') {
+    const next = !Boolean(this.state.edgeCollapsed?.[edge]);
+    this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [edge]: next };
+    this.render();
+  }
+
+  toggleAgentPanel() {
+    const loc = this._panelDockOf('agent');
+    if (loc === 'float') {
+      // Dock back to right & collapse, or bring forward
+      this.dockTab('agent', 'right');
       return;
     }
+    if (this.state.edgeCollapsed?.[loc]) {
+      this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [loc]: false };
+      this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [loc]: 'agent' };
+      this.state.sidebarTab = 'agent';
+    } else {
+      this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [loc]: true };
+    }
+    this.render();
+  }
+
+  undockTab(tabId, dropPos = null) {
+    if (!tabId) return;
+    const undocked = { ...(this.state.undockedTabs || {}) };
+    if (undocked[tabId] && !dropPos) {
+      this.dockTab(tabId, 'right');
+      return;
+    }
+    const prevEdge = this._panelDockOf(tabId);
     const existingCount = Object.keys(undocked).length;
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 820;
     const w = 376;
-    const h = Math.min(640, Math.max(430, vh - 120));
-    const x = Math.max(20, vw - w - 410 - existingCount * 36);
-    const y = Math.max(66, 72 + existingCount * 28);
+    const h = Math.min(620, Math.max(400, vh - 140));
+    const x = dropPos ? Math.max(12, Math.min(vw - w - 12, dropPos.x)) : Math.max(20, vw - w - 410 - existingCount * 36);
+    const y = dropPos ? Math.max(60, Math.min(vh - 120, dropPos.y)) : Math.max(66, 72 + existingCount * 28);
     this.state.undockTopZ = (this.state.undockTopZ || 520) + 1;
     undocked[tabId] = { x, y, w, h, z: this.state.undockTopZ };
     this.state.undockedTabs = undocked;
+    this.state.panelDocks = { ...(this.state.panelDocks || {}), [tabId]: 'float' };
 
-    const allTabs = ['agent', 'data', 'format', 'queries', 'templates'];
-    if (this.state.sidebarTab === tabId) {
-      const nextDocked = allTabs.find((t) => !undocked[t]);
-      if (nextDocked) this.state.sidebarTab = nextDocked;
+    if (prevEdge !== 'float') {
+      const rem = this._tabsOnEdge(prevEdge);
+      this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [prevEdge]: rem[0] || '' };
     }
     if (tabId === 'data') this.openDataTab(true);
     else this.render();
   }
 
-  dockTab(tabId) {
+  dockTab(tabId, edge = 'right') {
     if (!tabId) return;
+    const targetEdge = ['left', 'right', 'top', 'bottom'].includes(edge) ? edge : 'right';
+    const prevEdge = this._panelDockOf(tabId);
     const undocked = { ...(this.state.undockedTabs || {}) };
     delete undocked[tabId];
     this.state.undockedTabs = undocked;
+    this.state.panelDocks = { ...(this.state.panelDocks || {}), [tabId]: targetEdge };
+    this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [targetEdge]: tabId };
+    this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [targetEdge]: false };
     this.state.sidebarTab = tabId;
+    if (prevEdge !== 'float' && prevEdge !== targetEdge) {
+      const rem = this._tabsOnEdge(prevEdge);
+      this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [prevEdge]: rem[0] || '' };
+    }
     this.render();
+  }
+
+  _renderDockControls(tabId, curLoc) {
+    if (curLoc === 'float') {
+      const edges = [
+        ['left', '⇤', 'Dock Left'],
+        ['top', '⤒', 'Dock Top'],
+        ['bottom', '⤓', 'Dock Bottom'],
+        ['right', '⇥', 'Dock Right'],
+      ];
+      return `
+        <div class="cp-dock-btns" title="Dock panel to any side of the canvas">
+          ${edges
+            .map(
+              ([e, sym, ttl]) =>
+                `<button class="cp-dock-icon" data-dock-tab-id="${tabId}" data-dock-edge="${e}" title="${ttl}">${sym}</button>`
+            )
+            .join('')}
+        </div>
+      `;
+    }
+    const collapseSym = curLoc === 'right' ? '›' : curLoc === 'left' ? '‹' : curLoc === 'top' ? '▴' : '▾';
+    return `
+      <div class="cp-dock-btns">
+        <button class="cp-dock-icon" data-undock-tab="${tabId}" title="Undock as floating window">⤢</button>
+        <button class="cp-dock-icon" data-collapse-edge="${curLoc}" title="Collapse panel" style="font-size:15px;">${collapseSym}</button>
+      </div>
+    `;
+  }
+
+  _startPanelDrag(tabId, startEvt, { fromDocked = false, winEl = null } = {}) {
+    if (startEvt.target.closest('button, input, select')) return;
+    startEvt.preventDefault();
+    const iframe = this.querySelector('#cp-live-frame');
+    const zones = this.querySelector('#cp-dock-zones');
+    const stage = this.querySelector('#cp-canvas-stage');
+    if (iframe) iframe.style.pointerEvents = 'none';
+
+    const startX = startEvt.clientX;
+    const startY = startEvt.clientY;
+    let moved = false;
+    let hoveredEdge = null;
+    let floatCfg = !fromDocked ? this.state.undockedTabs?.[tabId] : null;
+    const origX = floatCfg ? floatCfg.x : 0;
+    const origY = floatCfg ? floatCfg.y : 0;
+
+    // Lightweight ghost pill when dragging out of a docked edge
+    let ghost = null;
+    const meta = this._tabMeta(tabId);
+
+    const detectEdge = (cx, cy) => {
+      if (!stage) return null;
+      const r = stage.getBoundingClientRect();
+      if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
+      const edgeBandX = Math.min(120, r.width * 0.16);
+      const edgeBandY = Math.min(95, r.height * 0.18);
+      if (cx - r.left <= edgeBandX) return 'left';
+      if (r.right - cx <= edgeBandX) return 'right';
+      if (cy - r.top <= edgeBandY) return 'top';
+      if (r.bottom - cy <= edgeBandY) return 'bottom';
+      return null;
+    };
+
+    const setHighlight = (edge) => {
+      hoveredEdge = edge;
+      if (!zones) return;
+      zones.querySelectorAll('.cp-dock-zone').forEach((z) => {
+        z.classList.toggle('active', z.dataset.dropEdge === edge);
+      });
+    };
+
+    const onMove = (mv) => {
+      const dx = mv.clientX - startX;
+      const dy = mv.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 6) return;
+      if (!moved) {
+        moved = true;
+        if (zones) zones.classList.add('visible');
+        if (fromDocked) {
+          ghost = document.createElement('div');
+          ghost.className = 'cp-drag-ghost-pill';
+          ghost.textContent = `${meta.icon} ${meta.label} — drop on any edge to dock, or middle to float`;
+          document.body.appendChild(ghost);
+        }
+      }
+      if (winEl && floatCfg) {
+        floatCfg.x = Math.max(8, Math.min((window.innerWidth || 1280) - 120, origX + dx));
+        floatCfg.y = Math.max(54, Math.min((window.innerHeight || 820) - 60, origY + dy));
+        winEl.style.left = `${floatCfg.x}px`;
+        winEl.style.top = `${floatCfg.y}px`;
+      }
+      if (ghost) {
+        ghost.style.left = `${mv.clientX + 12}px`;
+        ghost.style.top = `${mv.clientY + 12}px`;
+      }
+      setHighlight(detectEdge(mv.clientX, mv.clientY));
+    };
+
+    const onUp = (up) => {
+      if (iframe) iframe.style.pointerEvents = '';
+      if (zones) zones.classList.remove('visible');
+      setHighlight(null);
+      if (ghost) ghost.remove();
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+
+      if (!moved) return;
+      const dropEdge = detectEdge(up.clientX, up.clientY);
+      if (dropEdge) {
+        this.dockTab(tabId, dropEdge);
+      } else if (fromDocked) {
+        this.undockTab(tabId, { x: up.clientX - 180, y: up.clientY - 18 });
+      } else if (winEl && floatCfg) {
+        floatCfg.w = Math.round(winEl.getBoundingClientRect().width);
+        floatCfg.h = Math.round(winEl.getBoundingClientRect().height);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   }
 
   bringFloatToFront(tabId) {
@@ -3356,8 +3558,87 @@ export class DataAppCopilot extends HTMLElement {
           background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; white-space: nowrap;
         }
         .cp-pill-green { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
-        .cp-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 380px; }
-        .cp-canvas-col { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #eef2f7; }
+        .cp-main { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
+        .cp-mid-row { flex: 1; min-height: 0; display: flex; flex-direction: row; min-width: 0; }
+        .cp-canvas-col { position: relative; flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #eef2f7; }
+        .cp-quickbar {
+          height: 40px; flex: 0 0 40px; padding: 0 12px; background: #ffffff; border-bottom: 1px solid #e2e8f0;
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+        }
+        .cp-quickbar::-webkit-scrollbar { display: none; }
+        .cp-qb-left, .cp-qb-right { display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; flex: 0 0 auto; }
+        .cp-qb-sep { width: 1px; height: 20px; background: #e2e8f0; margin: 0 2px; }
+        .cp-qb-btn {
+          height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid #e2e8f0;
+          background: #f8fafc; color: #334155; font-size: 12px; font-weight: 600; cursor: pointer;
+          display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+          transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+        }
+        .cp-qb-btn:hover:not(:disabled) { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+        .cp-qb-btn.active { background: #eef2ff; border-color: #818cf8; color: #3730a3; }
+        .cp-qb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .cp-qb-seg {
+          display: inline-flex; align-items: center; background: #f1f5f9; border: 1px solid #e2e8f0;
+          border-radius: 8px; padding: 2px; gap: 2px;
+        }
+        .cp-qb-pill {
+          height: 24px; padding: 0 9px; border-radius: 6px; border: none; background: transparent;
+          color: #475569; font-size: 11.5px; font-weight: 600; cursor: pointer;
+          display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+        }
+        .cp-qb-pill.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+        .cp-qb-pill.active-overlap { background: #0284c7; color: #ffffff; }
+        .cp-dock { background: #ffffff; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+        .cp-dock-left { flex: 0 0 360px; max-width: 42vw; border-right: 1px solid #e2e8f0; }
+        .cp-dock-right { flex: 0 0 380px; max-width: 42vw; border-left: 1px solid #e2e8f0; }
+        .cp-dock-top { flex: 0 0 265px; max-height: 40vh; border-bottom: 1px solid #e2e8f0; }
+        .cp-dock-bottom { flex: 0 0 265px; max-height: 40vh; border-top: 1px solid #e2e8f0; }
+        .cp-dock-left.collapsed, .cp-dock-right.collapsed {
+          flex: 0 0 38px !important; width: 38px; align-items: center; padding: 8px 4px; gap: 6px; background: #f8fafc;
+        }
+        .cp-dock-top.collapsed, .cp-dock-bottom.collapsed {
+          flex: 0 0 34px !important; height: 34px; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 12px; gap: 8px; background: #f8fafc;
+        }
+        .cp-rail-btn {
+          width: 28px; height: 28px; border-radius: 7px; border: 1px solid transparent; background: transparent;
+          color: #475569; font-size: 13px; cursor: pointer; display: grid; place-items: center;
+        }
+        .cp-rail-btn:hover { background: #e2e8f0; color: #0f172a; }
+        .cp-rail-btn.rail-primary { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; font-weight: 700; }
+        .cp-dock-btns { display: inline-flex; align-items: center; gap: 2px; }
+        .cp-dock-icon {
+          width: 22px; height: 22px; border-radius: 5px; border: 1px solid transparent; background: transparent;
+          color: #64748b; font-size: 11px; font-weight: 700; cursor: pointer; display: grid; place-items: center; padding: 0;
+        }
+        .cp-dock-icon:hover { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+        .cp-dock-icon.active { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; }
+        .cp-dock-zones {
+          position: absolute; inset: 0; z-index: 600; pointer-events: none; display: none;
+        }
+        .cp-dock-zones.visible { display: block; }
+        .cp-dock-zone {
+          position: absolute; border: 2px dashed rgba(26, 115, 232, 0.45);
+          background: rgba(26, 115, 232, 0.08); border-radius: 12px;
+          display: flex; align-items: center; justify-content: center;
+          transition: background 110ms ease, border-color 110ms ease;
+        }
+        .cp-dock-zone span {
+          background: rgba(255, 255, 255, 0.94); color: #1d4ed8; font-size: 11.5px; font-weight: 700;
+          padding: 4px 10px; border-radius: 999px; border: 1px solid #bfdbfe; box-shadow: 0 2px 8px rgba(15,23,42,0.1);
+        }
+        .cp-dock-zone.active { background: rgba(26, 115, 232, 0.22); border-color: #1a73e8; border-style: solid; }
+        .cp-dock-zone.active span { background: #1a73e8; color: #ffffff; border-color: #1a73e8; }
+        .cp-dz-left { top: 14px; bottom: 14px; left: 14px; width: 110px; }
+        .cp-dz-right { top: 14px; bottom: 14px; right: 14px; width: 110px; }
+        .cp-dz-top { top: 14px; left: 136px; right: 136px; height: 74px; }
+        .cp-dz-bottom { bottom: 14px; left: 136px; right: 136px; height: 74px; }
+        .cp-drag-ghost-pill {
+          position: fixed; z-index: 10000; pointer-events: none;
+          background: #1e293b; color: #ffffff; font-size: 11.5px; font-weight: 600;
+          padding: 6px 12px; border-radius: 999px; box-shadow: 0 10px 24px rgba(15,23,42,0.28);
+          white-space: nowrap;
+        }
         .cp-canvas-subbar {
           min-height: 38px; padding: 6px 14px; background: #f8fafc; border-bottom: 1px solid #e2e8f0;
           display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: #475569;
@@ -3413,8 +3694,10 @@ export class DataAppCopilot extends HTMLElement {
         .cp-tab.floating { color: #0f766e; background: #f0fdfa; }
         .cp-pane-bar {
           display: flex; align-items: center; justify-content: space-between; gap: 6px;
-          padding: 6px 12px; border-bottom: 1px solid #f1f5f9; background: #ffffff; flex: 0 0 auto;
+          padding: 5px 10px; border-bottom: 1px solid #f1f5f9; background: #ffffff; flex: 0 0 auto;
+          cursor: grab; user-select: none;
         }
+        .cp-pane-bar:active { cursor: grabbing; }
         .cp-pane-bar-title { font-size: 11.5px; font-weight: 700; color: #334155; display: inline-flex; align-items: center; gap: 5px; }
         .cp-undock-btn {
           height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid #e2e8f0;
@@ -3910,18 +4193,30 @@ export class DataAppCopilot extends HTMLElement {
         <header id="cp-topbar-slot" class="cp-topbar"></header>
         <section id="cp-agent-stage" class="cp-agent-stage" style="display:none;"></section>
         <div id="cp-canvas-stage" class="cp-main" style="display:none;">
-          <section class="cp-canvas-col">
-            <div id="cp-runtime-err-slot"></div>
-            <div id="cp-canvas-subbar" class="cp-canvas-subbar" style="display:none;">
-              <div id="cp-selection-slot"></div>
-            </div>
-            <div class="cp-frame-wrap">
-              <div id="cp-empty-workspace-slot" style="display:none;height:100%;align-items:center;justify-content:center;padding:32px;background:#f8fafc;"></div>
-              <iframe id="cp-live-frame" title="Live Data App"></iframe>
-              <div id="cp-canvas-drop-shield"><div id="cp-drop-indicator"><span>Drop here</span></div></div>
-            </div>
-          </section>
-          <aside id="cp-side-slot" class="cp-side"></aside>
+          <aside id="cp-dock-top" class="cp-dock cp-dock-top" style="display:none;"></aside>
+          <div class="cp-mid-row">
+            <aside id="cp-dock-left" class="cp-dock cp-dock-left" style="display:none;"></aside>
+            <section class="cp-canvas-col">
+              <div id="cp-quickbar-slot" class="cp-quickbar"></div>
+              <div id="cp-runtime-err-slot"></div>
+              <div id="cp-canvas-subbar" class="cp-canvas-subbar" style="display:none;">
+                <div id="cp-selection-slot"></div>
+              </div>
+              <div class="cp-frame-wrap">
+                <div id="cp-empty-workspace-slot" style="display:none;height:100%;align-items:center;justify-content:center;padding:32px;background:#f8fafc;"></div>
+                <iframe id="cp-live-frame" title="Live Data App"></iframe>
+                <div id="cp-canvas-drop-shield"><div id="cp-drop-indicator"><span>Drop here</span></div></div>
+              </div>
+            </section>
+            <aside id="cp-dock-right" class="cp-dock cp-dock-right" style="display:none;"></aside>
+          </div>
+          <aside id="cp-dock-bottom" class="cp-dock cp-dock-bottom" style="display:none;"></aside>
+          <div id="cp-dock-zones" class="cp-dock-zones">
+            <div class="cp-dock-zone cp-dz-left" data-drop-edge="left"><span>⇤ Dock Left</span></div>
+            <div class="cp-dock-zone cp-dz-right" data-drop-edge="right"><span>Dock Right ⇥</span></div>
+            <div class="cp-dock-zone cp-dz-top" data-drop-edge="top"><span>⤒ Dock Top</span></div>
+            <div class="cp-dock-zone cp-dz-bottom" data-drop-edge="bottom"><span>⤓ Dock Bottom</span></div>
+          </div>
         </div>
         <div id="cp-float-layer"></div>
         <div id="cp-modal-slot"></div>
@@ -3994,20 +4289,17 @@ export class DataAppCopilot extends HTMLElement {
                       : `<option value="">New Workspace (no apps yet)</option>`
                   }
                 </select>
-                <button id="cp-new-app-btn" class="cp-btn cp-btn-primary" title="Start a brand-new blank Grid Canvas Data App">+ New App</button>
-                <button id="cp-import-btn" class="cp-btn">+ Import</button>
-                ${dashId ? `<span class="cp-pill">Looker #${esc(dashId)}</span>` : ''}
+                <button id="cp-new-app-btn" class="cp-btn cp-btn-primary" title="Start a brand-new blank Grid Canvas Data App">+ New</button>
+                <button id="cp-import-btn" class="cp-btn">Import</button>
               `
           }
         </div>
 
         <div class="cp-group">
           ${
-            this.state.iapAuthRequired
+            this.state.iapAuthRequired || this.state.lookerAuthRequired
               ? ''
-              : this.state.lookerAuthRequired
-                ? `<button id="cp-looker-signin-top" class="cp-btn cp-btn-primary">Sign in with Looker</button>`
-                : isAgentView
+              : isAgentView
                 ? `
                   ${oauthBadge}
                   <button id="cp-top-skills-btn" class="cp-btn" title="View or paste Markdown skills">⚙ Skills (${activeSkillCount})</button>
@@ -4015,21 +4307,6 @@ export class DataAppCopilot extends HTMLElement {
                   <button id="cp-open-canvas-top" class="cp-btn cp-btn-gemini" style="height:32px;border-radius:8px;" ${!app ? 'disabled' : ''}>Open Canvas →</button>
                 `
                 : `
-                  <button id="cp-data-btn" class="cp-btn ${this.state.sidebarTab === 'data' ? 'cp-btn-active' : ''}" ${!app ? 'disabled' : ''}>+ Data Tile</button>
-                  ${
-                    isGrid
-                      ? `<div class="cp-mode-switch" title="Snap automatically shifts tiles cleanly; Overlap lets tiles stack freely">
-                           <button id="cp-snap-mode-btn" class="cp-mode-pill ${!this.state.allowOverlap ? 'active' : ''}">⊞ Snap</button>
-                           <button id="cp-overlap-mode-btn" class="cp-mode-pill ${this.state.allowOverlap ? 'active overlap-active' : ''}">❏ Overlap</button>
-                         </div>`
-                      : `<span class="cp-pill">✦ High-Fidelity</span>
-                         <button id="cp-convert-grid-btn" class="cp-btn cp-btn-primary" ${
-                           this.state.converting || !app ? 'disabled' : ''
-                         }>${this.state.converting ? 'Converting…' : '⊞ Convert to Grid'}</button>`
-                  }
-                  <button id="cp-edit-toggle" class="cp-btn ${this.state.editMode ? 'cp-btn-active' : ''}">
-                    ${this.state.editMode ? '✎ Edit' : '▶ Interact'}
-                  </button>
                   <button id="cp-undo-btn" class="cp-btn" ${app?.undoCount ? '' : 'disabled'} title="Undo (Cmd/Ctrl+Z)">↶</button>
                   <button id="cp-redo-btn" class="cp-btn" ${app?.redoCount ? '' : 'disabled'} title="Redo (Cmd/Ctrl+Shift+Z)">↷</button>
                   <button id="cp-github-btn" class="cp-btn" title="Audit, screenshot tabs & export to GitHub" ${!app ? 'disabled' : ''}>⇪ GitHub</button>
@@ -4050,28 +4327,17 @@ export class DataAppCopilot extends HTMLElement {
       if (agentStage) {
         agentStage.style.display = 'flex';
         agentStage.innerHTML = `
-          <div style="margin:auto;max-width:480px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:30px 28px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
+          <div style="margin:auto;max-width:380px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:34px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
             <div class="cp-hero-mark">${GEMINI_SPARKLE_SVG}</div>
-            <h2 style="margin:0;font-size:20px;color:#0f172a;">Connect to Google Cloud (IAP)</h2>
-            <p style="margin:0;font-size:13px;line-height:1.55;color:#475569;">
-              ${
-                isOAuth2Mode
-                  ? `Data App Copilot's Vertex AI backend is protected by <strong>Google Cloud Identity-Aware Proxy</strong>. Sign in once with Google to connect securely from inside Looker — <strong>zero third-party cookies required</strong>.`
-                  : `Data App Copilot's Vertex AI backend is protected by <strong>Google Cloud Identity-Aware Proxy</strong>. Set the <code>copilot_google_oauth_client_id</code> Looker User Attribute (recommended, zero cookies), or open Data App Copilot in its standalone Cloud Run tab below.`
-              }
+            <h2 style="margin:0;font-size:20px;color:#0f172a;">Sign in with Google</h2>
+            <p style="margin:0;font-size:13.5px;line-height:1.5;color:#64748b;">
+              Sign in to connect Data App Copilot.
             </p>
-            ${
-              !isOAuth2Mode && this.state.iapRetried
-                ? `<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fcd34d;border-radius:9px;padding:9px 11px;text-align:left;line-height:1.45;">
-                     <strong>Third-party cookies are blocked</strong> inside Looker's sandboxed iframe. Configure <code>copilot_google_oauth_client_id</code> in Looker User Attributes + Cloud Run IAP <code>programmatic_clients</code> for cookie-free Extension access, or open Standalone below.
-                   </div>`
-                : ''
-            }
             <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
-              <button id="cp-iap-signin-btn" class="cp-btn cp-btn-primary" style="height:38px;padding:0 20px;font-size:13.5px;">Sign in with Google</button>
-              ${!isOAuth2Mode ? `<button id="cp-iap-retry-btn" class="cp-btn" style="height:38px;padding:0 14px;">↻ Retry Connection</button>` : ''}
+              <button id="cp-iap-signin-btn" class="cp-btn cp-btn-primary" style="height:40px;padding:0 24px;font-size:13.5px;">Sign in with Google</button>
+              ${!isOAuth2Mode ? `<button id="cp-iap-retry-btn" class="cp-btn" style="height:40px;padding:0 14px;">↻ Retry</button>` : ''}
             </div>
-            <button id="cp-iap-standalone-btn" class="cp-hero-link" style="font-size:12.5px;margin-top:2px;">Open Data App Copilot Standalone ↗</button>
+            <button id="cp-iap-standalone-btn" class="cp-hero-link" style="font-size:12px;margin-top:2px;">Open standalone ↗</button>
           </div>
         `;
       }
@@ -4081,24 +4347,20 @@ export class DataAppCopilot extends HTMLElement {
     }
 
     if (this.state.lookerAuthRequired) {
-      const instHost = String(this.state.status?.instanceUrl || 'Looker').replace(/^https?:\/\//, '');
       const isExt = this.sdk.mode === 'looker-extension';
       if (agentStage) {
         agentStage.style.display = 'flex';
         agentStage.innerHTML = `
-          <div style="margin:auto;max-width:480px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:32px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
+          <div style="margin:auto;max-width:380px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:34px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
             <div class="cp-hero-mark">${GEMINI_SPARKLE_SVG}</div>
             <h2 style="margin:0;font-size:21px;color:#0f172a;">Sign in with Looker</h2>
-            <p style="margin:0;font-size:13.5px;line-height:1.55;color:#475569;">
-              Connect your Looker account on <strong>${esc(instHost)}</strong> via OAuth 2.0 PKCE so Data App Copilot explores LookML models, runs live queries, and publishes Data Apps strictly under <strong>your own</strong> Looker permissions.
+            <p style="margin:0;font-size:13.5px;line-height:1.5;color:#64748b;">
+              Sign in to start building Data Apps.
             </p>
-            <div style="width:100%;font-size:12px;color:#065f46;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;padding:9px 12px;line-height:1.45;">
-              Zero shared API keys — every query, folder, and published Data App runs directly as your signed-in Looker user.
+            <div style="display:flex;gap:10px;justify-content:center;margin-top:4px;">
+              <button id="cp-looker-oauth-btn" class="cp-btn cp-btn-primary" style="height:40px;padding:0 24px;font-size:13.5px;">Sign in with Looker</button>
             </div>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
-              <button id="cp-looker-oauth-btn" class="cp-btn cp-btn-primary" style="height:38px;padding:0 20px;font-size:13.5px;">Sign in with Looker</button>
-            </div>
-            ${!isExt ? `<button id="cp-looker-oauth-sametab" class="cp-hero-link" style="font-size:12px;">Popup blocked? Sign in in this tab →</button>` : ''}
+            ${!isExt ? `<button id="cp-looker-oauth-sametab" class="cp-hero-link" style="font-size:12px;">Sign in in this tab →</button>` : ''}
           </div>
         `;
       }
@@ -4108,7 +4370,7 @@ export class DataAppCopilot extends HTMLElement {
     }
 
     if (agentStage) agentStage.style.display = isAgentView ? 'flex' : 'none';
-    if (canvasStage) canvasStage.style.display = isAgentView ? 'none' : 'grid';
+    if (canvasStage) canvasStage.style.display = isAgentView ? 'none' : 'flex';
 
     if (isAgentView && agentStage) {
       agentStage.innerHTML = this.renderAgentOnlyStage(models, activeSkillCount);
@@ -4173,13 +4435,44 @@ export class DataAppCopilot extends HTMLElement {
         }
       }
 
-      const side = this.querySelector('#cp-side-slot');
+      // Render clean Canvas Quick-Tools Ribbon (Edit/Interact, Grid Snap/Overlap, Panel Toggle)
+      const quickbar = this.querySelector('#cp-quickbar-slot');
+      if (quickbar) {
+        const agentEdge = this._panelDockOf('agent');
+        const agentCollapsed = agentEdge !== 'float' && Boolean(this.state.edgeCollapsed?.[agentEdge]);
+        quickbar.innerHTML = `
+          <div class="cp-qb-left">
+            <div class="cp-qb-seg" title="Switch between visual canvas editing and live chart interaction">
+              <button id="cp-qb-edit" class="cp-qb-pill ${this.state.editMode ? 'active' : ''}">✎ Edit</button>
+              <button id="cp-qb-interact" class="cp-qb-pill ${!this.state.editMode ? 'active' : ''}">▶ Interact</button>
+            </div>
+            <span class="cp-qb-sep"></span>
+            ${
+              isGrid
+                ? `<div class="cp-qb-seg" title="Snap shifts tiles cleanly; Overlap lets tiles stack freely">
+                     <button id="cp-snap-mode-btn" class="cp-qb-pill ${!this.state.allowOverlap ? 'active' : ''}">⊞ Snap</button>
+                     <button id="cp-overlap-mode-btn" class="cp-qb-pill ${this.state.allowOverlap ? 'active-overlap' : ''}">❏ Overlap</button>
+                   </div>`
+                : `<span class="cp-pill">✦ High-Fidelity</span>
+                   <button id="cp-convert-grid-btn" class="cp-qb-btn active" ${
+                     this.state.converting || !app ? 'disabled' : ''
+                   }>${this.state.converting ? 'Converting…' : '⊞ Convert to Grid'}</button>`
+            }
+          </div>
+          <div class="cp-qb-right">
+            ${dashId ? `<span class="cp-pill">Looker #${esc(dashId)}</span>` : ''}
+            <button id="cp-toggle-agent-panel" class="cp-qb-btn ${!agentCollapsed ? 'active' : ''}" title="${
+              agentCollapsed ? 'Open Agent side panel' : 'Hide side panel for full-width canvas'
+            }">◧ ${agentCollapsed ? 'Open Agent Panel' : 'Hide Panel'}</button>
+          </div>
+        `;
+      }
+
       const floatLayer = this.querySelector('#cp-float-layer');
       const undockedMap = this.state.undockedTabs || {};
-      const allTabIds = ['agent', 'data', 'format', 'queries', 'templates'];
-      const dockedTabIds = allTabIds.filter((tid) => !undockedMap[tid]);
+      const allEdges = ['left', 'right', 'top', 'bottom'];
 
-      // Snapshot scroll positions across sidebar + all floating windows BEFORE re-render so clicking never jumps to top!
+      // Snapshot scroll positions across ALL 4 docks + floating windows BEFORE re-render so clicking never jumps to top!
       const scrollSels = ['.cp-data-pane', '.cp-chat-feed', '.cp-tpl-list', '.cp-queries-list', '#cp-measures-list', '#cp-dims-list', '.cp-picker-list'];
       const captureScrolls = (container) => {
         const map = {};
@@ -4200,8 +4493,15 @@ export class DataAppCopilot extends HTMLElement {
           }
         }
       };
-      const prevSideTab = side?.dataset?.activeTab || this.state.sidebarTab;
-      const sideScrolls = captureScrolls(side);
+      const dockScrolls = {};
+      const prevDockTab = {};
+      for (const edge of allEdges) {
+        const el = this.querySelector(`#cp-dock-${edge}`);
+        if (el) {
+          dockScrolls[edge] = captureScrolls(el);
+          prevDockTab[edge] = el.dataset.activeTab || '';
+        }
+      }
       const floatScrolls = {};
       if (floatLayer) {
         floatLayer.querySelectorAll('.cp-float-win[data-float-tab]').forEach((winEl) => {
@@ -4209,49 +4509,75 @@ export class DataAppCopilot extends HTMLElement {
         });
       }
 
-      if (canvasStage) {
-        canvasStage.classList.toggle('all-undocked', dockedTabIds.length === 0);
-      }
-      if (side) {
-        if (dockedTabIds.length === 0) {
-          side.style.display = 'none';
-          side.innerHTML = '';
-          side.dataset.activeTab = '';
-        } else {
-          side.style.display = 'flex';
-          if (!dockedTabIds.includes(this.state.sidebarTab)) {
-            this.state.sidebarTab = dockedTabIds[0];
-          }
-          const activeMeta = this._tabMeta(this.state.sidebarTab);
-          side.dataset.activeTab = this.state.sidebarTab;
-          side.innerHTML = `
-            <div class="cp-tabs">
-              ${dockedTabIds
-                .map((tid) => {
-                  const m = this._tabMeta(tid);
-                  const isAct = this.state.sidebarTab === tid;
-                  const selDot = tid === 'format' && this.state.selectedTile ? ' •' : '';
-                  const shortLbl =
-                    m.id === 'templates'
-                      ? `Tpl (${(this.state.appTemplates || []).length + this.state.templates.length})`
-                      : m.id === 'queries'
-                        ? `Queries${(this.state.currentApp?.queries || []).length ? ` (${this.state.currentApp.queries.length})` : ''}`
-                        : m.label;
-                  return `<button class="cp-tab ${isAct ? 'active' : ''}" data-tab="${tid}" title="Open ${m.label}">${
-                    m.icon
-                  } ${shortLbl}${selDot}</button>`;
-                })
-                .join('')}
-            </div>
-            <div class="cp-pane-bar">
-              <span class="cp-pane-bar-title">${activeMeta.icon} ${esc(activeMeta.label)}</span>
-              <button class="cp-undock-btn" data-undock-tab="${this.state.sidebarTab}" title="Pop out into a draggable floating window">⤢ Undock</button>
-            </div>
-            ${this._renderTabBody(this.state.sidebarTab, models, isGrid, dashId)}
+      for (const edge of allEdges) {
+        const dockEl = this.querySelector(`#cp-dock-${edge}`);
+        if (!dockEl) continue;
+        const edgeTabs = this._tabsOnEdge(edge);
+        if (edgeTabs.length === 0) {
+          dockEl.style.display = 'none';
+          dockEl.classList.remove('collapsed');
+          dockEl.innerHTML = '';
+          dockEl.dataset.activeTab = '';
+          continue;
+        }
+        dockEl.style.display = 'flex';
+        const isCollapsed = Boolean(this.state.edgeCollapsed?.[edge]);
+        dockEl.classList.toggle('collapsed', isCollapsed);
+
+        let actTab = this.state.activeEdgeTab?.[edge];
+        if (!edgeTabs.includes(actTab)) {
+          actTab = edgeTabs[0];
+          this.state.activeEdgeTab[edge] = actTab;
+        }
+
+        if (isCollapsed) {
+          dockEl.dataset.activeTab = '';
+          const expandSym = edge === 'left' ? '›' : edge === 'right' ? '‹' : edge === 'top' ? '▾' : '▴';
+          dockEl.innerHTML = `
+            <button class="cp-rail-btn rail-primary" data-expand-edge="${edge}" title="Expand ${edge} panel">${expandSym}</button>
+            ${edgeTabs
+              .map((tid) => {
+                const m = this._tabMeta(tid);
+                return `<button class="cp-rail-btn" data-expand-edge="${edge}" data-expand-tab="${tid}" title="Open ${esc(m.label)}">${m.icon}</button>`;
+              })
+              .join('')}
           `;
-          if (prevSideTab === this.state.sidebarTab) {
-            restoreScrolls(side, sideScrolls);
+          continue;
+        }
+
+        const activeMeta = this._tabMeta(actTab);
+        dockEl.dataset.activeTab = actTab;
+        dockEl.innerHTML = `
+          ${
+            edgeTabs.length > 1
+              ? `<div class="cp-tabs">
+                  ${edgeTabs
+                    .map((tid) => {
+                      const m = this._tabMeta(tid);
+                      const isAct = actTab === tid;
+                      const selDot = tid === 'format' && this.state.selectedTile ? ' •' : '';
+                      const shortLbl =
+                        m.id === 'templates'
+                          ? `Tpl (${(this.state.appTemplates || []).length + this.state.templates.length})`
+                          : m.id === 'queries'
+                            ? `Queries${(this.state.currentApp?.queries || []).length ? ` (${this.state.currentApp.queries.length})` : ''}`
+                            : m.label;
+                      return `<button class="cp-tab ${isAct ? 'active' : ''}" data-tab="${tid}" data-tab-edge="${edge}" title="Open ${esc(m.label)}">${
+                        m.icon
+                      } ${shortLbl}${selDot}</button>`;
+                    })
+                    .join('')}
+                </div>`
+              : ''
           }
+          <div class="cp-pane-bar" data-dock-drag="${actTab}" title="Drag to redock on any side of the canvas or float">
+            <span class="cp-pane-bar-title">⋮⋮ ${activeMeta.icon} ${esc(activeMeta.label)}</span>
+            ${this._renderDockControls(actTab, edge)}
+          </div>
+          ${this._renderTabBody(actTab, models, isGrid, dashId)}
+        `;
+        if (prevDockTab[edge] === actTab) {
+          restoreScrolls(dockEl, dockScrolls[edge]);
         }
       }
 
@@ -4263,9 +4589,9 @@ export class DataAppCopilot extends HTMLElement {
             const m = this._tabMeta(tid);
             return `
               <div class="cp-float-win" data-float-tab="${tid}" style="left:${w.x}px;top:${w.y}px;width:${w.w}px;height:${w.h}px;z-index:${w.z};">
-                <div class="cp-float-head" data-float-drag="${tid}">
+                <div class="cp-float-head" data-float-drag="${tid}" title="Drag onto Left, Right, Top, or Bottom edge of the canvas to dock">
                   <span class="cp-float-title">⋮⋮ ${m.icon} ${esc(m.label)}</span>
-                  <button class="cp-undock-btn" data-dock-tab="${tid}" title="Dock back into sidebar">⇥ Dock</button>
+                  ${this._renderDockControls(tid, 'float')}
                 </div>
                 <div class="cp-float-body">
                   ${this._renderTabBody(tid, models, isGrid, dashId)}
@@ -4277,7 +4603,14 @@ export class DataAppCopilot extends HTMLElement {
         floatLayer.querySelectorAll('.cp-float-win[data-float-tab]').forEach((winEl) => {
           const tid = winEl.dataset.floatTab;
           if (floatScrolls[tid]) restoreScrolls(winEl, floatScrolls[tid]);
-          else if (prevSideTab === tid) restoreScrolls(winEl, sideScrolls);
+          else {
+            for (const edge of allEdges) {
+              if (prevDockTab[edge] === tid && dockScrolls[edge]) {
+                restoreScrolls(winEl, dockScrolls[edge]);
+                break;
+              }
+            }
+          }
         });
       }
 
@@ -6535,68 +6868,100 @@ export class DataAppCopilot extends HTMLElement {
     this.querySelector('#cp-redo-btn')?.addEventListener('click', () => this.handleRedo());
     this.querySelector('#cp-repub-btn')?.addEventListener('click', () => this.openRepublishModal());
 
-    this.querySelector('#cp-edit-toggle')?.addEventListener('click', () => {
-      this.state.editMode = !this.state.editMode;
-      const iframe = this.querySelector('#cp-live-frame');
-      iframe?.contentWindow?.postMessage({ type: 'copilot:set-edit-mode', editMode: this.state.editMode }, '*');
-      if (!this.state.editMode) this.state.selectedTile = null;
-      this.render();
+    this.querySelector('#cp-qb-edit')?.addEventListener('click', () => {
+      if (!this.state.editMode) {
+        this.state.editMode = true;
+        const iframe = this.querySelector('#cp-live-frame');
+        iframe?.contentWindow?.postMessage({ type: 'copilot:set-edit-mode', editMode: true }, '*');
+        this.render();
+      }
+    });
+    this.querySelector('#cp-qb-interact')?.addEventListener('click', () => {
+      if (this.state.editMode) {
+        this.state.editMode = false;
+        this.state.selectedTile = null;
+        const iframe = this.querySelector('#cp-live-frame');
+        iframe?.contentWindow?.postMessage({ type: 'copilot:set-edit-mode', editMode: false }, '*');
+        this.render();
+      }
+    });
+    this.querySelector('#cp-qb-pick-btn')?.addEventListener('click', () => {
+      this.setPickElementMode(!this.state.pickElementMode);
+    });
+    this.querySelector('#cp-qb-format-btn')?.addEventListener('click', () => {
+      this.focusPanel('format');
+    });
+    this.querySelector('#cp-qb-queries-btn')?.addEventListener('click', () => {
+      this.focusPanel('queries');
+    });
+    this.querySelector('#cp-toggle-agent-panel')?.addEventListener('click', () => {
+      this.toggleAgentPanel();
     });
 
     this.querySelectorAll('.cp-tab').forEach((btn) =>
       btn.addEventListener('click', () => {
         const tid = btn.dataset.tab;
-        if (this.state.undockedTabs?.[tid]) {
-          this.dockTab(tid);
+        const edge = btn.dataset.tabEdge || this._panelDockOf(tid);
+        if (edge === 'float') {
+          this.bringFloatToFront(tid);
           return;
         }
-        if (tid === 'data') this.openDataTab();
-        else {
+        if (tid === 'data') {
+          this.openDataTab();
+        } else {
+          this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [edge]: tid };
+          this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [edge]: false };
           this.state.sidebarTab = tid;
           this.render();
         }
       })
     );
     this.querySelectorAll('[data-undock-tab]').forEach((btn) =>
-      btn.addEventListener('click', () => this.undockTab(btn.dataset.undockTab))
-    );
-    this.querySelectorAll('[data-dock-tab]').forEach((btn) =>
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.dockTab(btn.dataset.dockTab);
+        this.undockTab(btn.dataset.undockTab);
       })
     );
+    this.querySelectorAll('[data-dock-edge]').forEach((btn) =>
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.dockTab(btn.dataset.dockTabId, btn.dataset.dockEdge);
+      })
+    );
+    this.querySelectorAll('[data-collapse-edge]').forEach((btn) =>
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.toggleEdgeCollapse(btn.dataset.collapseEdge);
+      })
+    );
+    this.querySelectorAll('[data-expand-edge]').forEach((btn) =>
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const edge = btn.dataset.expandEdge;
+        const tab = btn.dataset.expandTab;
+        this.state.edgeCollapsed = { ...(this.state.edgeCollapsed || {}), [edge]: false };
+        if (tab) {
+          this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [edge]: tab };
+          this.state.sidebarTab = tab;
+          if (tab === 'data') {
+            this.openDataTab();
+            return;
+          }
+        }
+        this.render();
+      })
+    );
+    this.querySelectorAll('[data-dock-drag]').forEach((bar) => {
+      const tid = bar.dataset.dockDrag;
+      bar.addEventListener('mousedown', (e) => this._startPanelDrag(tid, e, { fromDocked: true }));
+    });
     this.querySelectorAll('.cp-float-win').forEach((winEl) => {
       const tid = winEl.dataset.floatTab;
       winEl.addEventListener('mousedown', () => this.bringFloatToFront(tid));
       const head = winEl.querySelector('[data-float-drag]');
       head?.addEventListener('mousedown', (e) => {
-        if (e.target.closest('button')) return;
-        e.preventDefault();
         this.bringFloatToFront(tid);
-        const cfg = this.state.undockedTabs?.[tid];
-        if (!cfg) return;
-        const startX = e.clientX;
-        const startY = e.clientY;
-        const origX = cfg.x;
-        const origY = cfg.y;
-        const iframe = this.querySelector('#cp-live-frame');
-        if (iframe) iframe.style.pointerEvents = 'none';
-        const onMove = (mv) => {
-          cfg.x = Math.max(8, Math.min((window.innerWidth || 1280) - 120, origX + (mv.clientX - startX)));
-          cfg.y = Math.max(54, Math.min((window.innerHeight || 820) - 60, origY + (mv.clientY - startY)));
-          winEl.style.left = `${cfg.x}px`;
-          winEl.style.top = `${cfg.y}px`;
-        };
-        const onUp = () => {
-          if (iframe) iframe.style.pointerEvents = '';
-          cfg.w = Math.round(winEl.getBoundingClientRect().width);
-          cfg.h = Math.round(winEl.getBoundingClientRect().height);
-          window.removeEventListener('mousemove', onMove);
-          window.removeEventListener('mouseup', onUp);
-        };
-        window.addEventListener('mousemove', onMove);
-        window.addEventListener('mouseup', onUp);
+        this._startPanelDrag(tid, e, { fromDocked: false, winEl });
       });
     });
 
@@ -6641,8 +7006,7 @@ export class DataAppCopilot extends HTMLElement {
         this.render();
       });
       this.querySelector('#cp-fmt-ask-btn')?.addEventListener('click', () => {
-        if (!this.state.undockedTabs?.agent) this.state.sidebarTab = 'agent';
-        this.render();
+        this.focusPanel('agent');
         const inp = this.querySelector('#cp-chat-input');
         if (inp) {
           inp.focus();
@@ -6884,9 +7248,7 @@ export class DataAppCopilot extends HTMLElement {
       });
     }
     this.querySelector('#cp-data-open-format')?.addEventListener('click', () => {
-      if (this.state.undockedTabs?.format) this.bringFloatToFront('format');
-      else this.state.sidebarTab = 'format';
-      this.render();
+      this.focusPanel('format');
     });
 
     // Data Tile pane handlers (Multi-model, whole-model browsing, + Model / + Explore, click-to-sync)
@@ -7221,7 +7583,7 @@ export class DataAppCopilot extends HTMLElement {
     });
     this.querySelector('#cp-err-fix')?.addEventListener('click', () => {
       const errMsg = this.state.runtimeError;
-      this.state.sidebarTab = 'agent';
+      this.focusPanel('agent', false);
       this.state.runtimeError = '';
       this.render();
       this.sendChatMessage(
@@ -7315,7 +7677,7 @@ export class DataAppCopilot extends HTMLElement {
     );
     this.querySelector('#cp-hero-browse-tpls')?.addEventListener('click', () => {
       this.state.templateSubTab = 'apps';
-      this.state.sidebarTab = 'templates';
+      this.focusPanel('templates', false);
       this.setWorkspaceView('canvas');
     });
     this.querySelectorAll('.cp-toggle-tpl-prompt').forEach((btn) =>

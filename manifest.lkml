@@ -62,6 +62,7 @@ application: data_app_copilot {
       "https://fonts.googleapis.com",
       "https://fonts.gstatic.com",
       "http://localhost:8775",
+      "https://looker-data-app-copilot-82452831399.us-central1.run.app",
       "https://*.run.app",
       "https://looker.cloud-bi-opm.com"
     ]

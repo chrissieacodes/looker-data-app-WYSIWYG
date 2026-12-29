@@ -1056,10 +1056,9 @@ def render_preview_frame_html(
   <style>
     html, body {{ margin: 0; padding: 0; min-height: 100%; background: var(--app-bg, #f8fafc); }}
     #app-root {{ min-height: 100vh; }}
-    /* Keep Highcharts / AG Grid strictly contained inside .da-grid cells (never overflow neighbors) */
-    .da-grid > * {{ min-width: 0 !important; max-width: 100%; overflow: hidden; box-sizing: border-box; }}
-    .da-grid app-chart, .da-grid app-kpi, .da-grid app-grid {{ width: 100%; height: 100%; min-width: 0 !important; }}
-    .da-grid .da-chart-card, .da-grid .chart-container {{ min-width: 0 !important; width: 100% !important; overflow: hidden; }}
+    /* Match Looker's native hosted Data Apps runtime 1:1 — NEVER override .da-grid > * width/height:auto
+       (setting width/height:100% pushes the 6px tile gutter outside the cell and erases whitespace between charts!). */
+    .da-grid .da-chart-card, .da-grid .chart-container {{ min-width: 0 !important; }}
   </style>
 </head>
 <body>
@@ -1183,9 +1182,8 @@ def render_preview_srcdoc_html(
   <style>
     html, body {{ margin: 0; padding: 0; min-height: 100%; background: var(--app-bg, #f8fafc); }}
     #app-root {{ min-height: 100vh; }}
-    .da-grid > * {{ min-width: 0 !important; max-width: 100%; overflow: hidden; box-sizing: border-box; }}
-    .da-grid app-chart, .da-grid app-kpi, .da-grid app-grid {{ width: 100%; height: 100%; min-width: 0 !important; }}
-    .da-grid .da-chart-card, .da-grid .chart-container {{ min-width: 0 !important; width: 100% !important; overflow: hidden; }}
+    /* Match Looker's native hosted Data Apps runtime 1:1 — preserve runtime/data-app.css 12px tile gutters */
+    .da-grid .da-chart-card, .da-grid .chart-container {{ min-width: 0 !important; }}
   </style>
 </head>
 <body>

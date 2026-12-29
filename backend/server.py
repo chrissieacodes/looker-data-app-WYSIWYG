@@ -1120,11 +1120,17 @@ def render_preview_srcdoc_html(
 
     runtime_css = (RUNTIME_DIR / "data-app.css").read_text(encoding="utf-8", errors="replace")
     runtime_js_raw = (RUNTIME_DIR / "data-app.js").read_text(encoding="utf-8", errors="replace")
-    # Rewrite relative vendor Lit import inside data-app.js to hosted gstatic CDN
+    # Rewrite relative vendor Lit import and blob-unsafe import.meta.url calls inside data-app.js
     runtime_js = re.sub(
         r"""(['"])\.\./vendor/([^'"]+)\1""",
         rf"\g<1>{assets_url}/vendor/\g<2>\g<1>",
         runtime_js_raw,
+    )
+    runtime_js = (
+        runtime_js
+        .replace("new URL('./', import.meta.url).href", f"'{assets_url}/runtime/'")
+        .replace("import.meta.resolve('../vendor/')", f"'{assets_url}/vendor/'")
+        .replace("new URL('../vendor/', import.meta.url).href", f"'{assets_url}/vendor/'")
     )
     overlay_js = (EXTENSION_DIR / "canvas-overlay.js").read_text(encoding="utf-8", errors="replace")
 

@@ -357,6 +357,37 @@ export class DataAppCopilot extends HTMLElement {
     }
   }
 
+  _getCspNonce() {
+    if (window.__LOOKER_CSP_NONCE__) return window.__LOOKER_CSP_NONCE__;
+    if (document.currentScript?.nonce) return document.currentScript.nonce;
+    for (const s of document.querySelectorAll('script')) {
+      if (s.nonce) return s.nonce;
+    }
+    return '';
+  }
+
+  _applyCspNonceToHtml(rawHtml) {
+    let html = String(rawHtml || '');
+    if (!html) return html;
+    // Patch blob-unsafe import.meta.url/resolve calls inside embedded runtime/data-app.js
+    // (works immediately even against a backend deployed before the server-side patch!)
+    html = html
+      .replaceAll("new URL('./', import.meta.url).href", "(window.__LOOKER_DATA_APPS_ASSETS_URL__ + '/runtime/')")
+      .replaceAll("import.meta.resolve('../vendor/')", "(window.__LOOKER_DATA_APPS_ASSETS_URL__ + '/vendor/')")
+      .replaceAll("new URL('../vendor/', import.meta.url).href", "(window.__LOOKER_DATA_APPS_ASSETS_URL__ + '/vendor/')");
+    const nonce = this._getCspNonce();
+    if (!nonce) return html;
+    try {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      for (const s of doc.querySelectorAll('script')) {
+        s.setAttribute('nonce', nonce);
+      }
+      return `<!doctype html>\n${doc.documentElement.outerHTML}`;
+    } catch (_e) {
+      return html.replace(/<script(?=\s|>)/gi, `<script nonce="${nonce.replace(/"/g, '&quot;')}"`);
+    }
+  }
+
   async _mountSrcdocPreview(iframe, slug, expectedKey) {
     try {
       const res = await this.sdk.getPreviewBundle(slug, {
@@ -365,7 +396,7 @@ export class DataAppCopilot extends HTMLElement {
       });
       if (this._mountedFrameKey !== expectedKey) return;
       iframe.removeAttribute('src');
-      iframe.srcdoc = res.html || '';
+      iframe.srcdoc = this._applyCspNonceToHtml(res.html || '');
     } catch (err) {
       if (this._mountedFrameKey !== expectedKey) return;
       iframe.srcdoc = `<html><body style="font-family:Inter,sans-serif;padding:24px;color:#991b1b;">Could not load live canvas preview: ${esc(

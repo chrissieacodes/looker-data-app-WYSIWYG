@@ -10,6 +10,16 @@
 import { connectExtensionHost, LookerExtensionSDK } from '@looker/extension-sdk';
 import '../extension/copilot-app.js';
 
+// Capture Looker's page CSP nonce early so child `srcdoc` preview iframes can stamp
+// the exact nonce onto their `<script>` tags under Looker's `'strict-dynamic'` CSP.
+try {
+  const n =
+    document.currentScript?.nonce ||
+    Array.from(document.querySelectorAll('script')).find((s) => s.nonce)?.nonce ||
+    '';
+  if (n) window.__LOOKER_CSP_NONCE__ = n;
+} catch (_e) {}
+
 function injectBaseStyles() {
   if (document.getElementById('cp-ext-base-style')) return;
   const fontLink = document.createElement('link');

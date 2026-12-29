@@ -3617,10 +3617,10 @@ export class DataAppCopilot extends HTMLElement {
         .cp-dock-resizer-top { left: 0; right: 0; bottom: 0; height: 6px; cursor: row-resize; }
         .cp-dock-resizer-bottom { left: 0; right: 0; top: 0; height: 6px; cursor: row-resize; }
         .cp-dock-left.collapsed, .cp-dock-right.collapsed {
-          flex: 0 0 38px !important; width: 38px; align-items: center; padding: 8px 4px; gap: 6px; background: #f8fafc;
+          flex: 0 0 38px !important; width: 38px; align-items: center; justify-content: flex-start; padding: 6px 4px; gap: 4px; background: #f8fafc;
         }
         .cp-dock-top.collapsed, .cp-dock-bottom.collapsed {
-          flex: 0 0 34px !important; height: 34px; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 12px; gap: 8px; background: #f8fafc;
+          flex: 0 0 34px !important; height: 34px; flex-direction: row; align-items: center; justify-content: flex-start; padding: 0 8px; gap: 4px; background: #f8fafc;
         }
         .cp-rail-btn {
           width: 28px; height: 28px; border-radius: 7px; border: 1px solid transparent; background: transparent;
@@ -3716,11 +3716,39 @@ export class DataAppCopilot extends HTMLElement {
         .cp-tab.floating { color: #0f766e; background: #f0fdfa; }
         .cp-pane-bar {
           display: flex; align-items: center; justify-content: space-between; gap: 6px;
-          padding: 5px 10px; border-bottom: 1px solid #f1f5f9; background: #ffffff; flex: 0 0 auto;
-          cursor: grab; user-select: none;
+          padding: 5px 8px 5px 10px; border-bottom: 1px solid #e2e8f0; background: #f8fafc; flex: 0 0 36px;
+          cursor: grab; user-select: none; min-width: 0;
         }
         .cp-pane-bar:active { cursor: grabbing; }
-        .cp-pane-bar-title { font-size: 11.5px; font-weight: 700; color: #334155; display: inline-flex; align-items: center; gap: 5px; }
+        .cp-pane-bar-title {
+          font-size: 11.5px; font-weight: 700; color: #334155;
+          display: inline-flex; align-items: center; gap: 5px;
+          min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .cp-pane-bar-right {
+          display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto;
+        }
+        .cp-dock-tab-icons {
+          display: inline-flex; align-items: center; gap: 2px;
+        }
+        .cp-tab.cp-dock-tab-btn {
+          position: relative; flex: 0 0 auto; width: 25px; height: 25px; padding: 0;
+          border-radius: 6px; border: 1px solid transparent; background: transparent;
+          color: #64748b; font-size: 12.5px; font-weight: 600; cursor: pointer;
+          display: inline-flex; align-items: center; justify-content: center;
+        }
+        .cp-tab.cp-dock-tab-btn:hover { background: #e2e8f0; color: #0f172a; border-bottom-color: transparent; }
+        .cp-tab.cp-dock-tab-btn.active {
+          background: #eef2ff; color: #1a73e8; border: 1px solid #c7d2fe;
+          box-shadow: 0 1px 2px rgba(26, 115, 232, 0.12);
+        }
+        .cp-dock-tab-dot {
+          position: absolute; top: 3px; right: 3px; width: 5px; height: 5px;
+          border-radius: 999px; background: #1a73e8;
+        }
+        .cp-dock-sep {
+          width: 1px; height: 15px; background: #cbd5e1; margin: 0 2px; flex: 0 0 1px;
+        }
         .cp-undock-btn {
           height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid #e2e8f0;
           background: #f8fafc; color: #475569; font-size: 10.5px; font-weight: 600; cursor: pointer;
@@ -3835,11 +3863,6 @@ export class DataAppCopilot extends HTMLElement {
           font-size: 11.5px; font-weight: 600; color: #334155; cursor: pointer;
         }
         .cp-viz-btn.active { background: #eef2ff; border-color: #4f46e5; color: #3730a3; }
-        .cp-tab {
-          height: 40px; border: none; background: transparent; font-size: 12.5px; font-weight: 600;
-          color: #64748b; cursor: pointer; border-bottom: 2px solid transparent;
-        }
-        .cp-tab.active { color: #4f46e5; border-bottom-color: #4f46e5; background: #fff; }
         .cp-agent-bar {
           padding: 9px 12px; border-bottom: 1px solid #f1f5f9; display: flex; align-items: center; justify-content: space-between; gap: 8px;
         }
@@ -4580,34 +4603,36 @@ export class DataAppCopilot extends HTMLElement {
         if (sz) dockEl.style.flexBasis = `${sz}px`;
 
         const activeMeta = this._tabMeta(actTab);
+        const multiTabIconsHtml =
+          edgeTabs.length > 1
+            ? `<div class="cp-dock-tab-icons" title="Switch docked panel">
+                ${edgeTabs
+                  .map((tid) => {
+                    const m = this._tabMeta(tid);
+                    const isAct = actTab === tid;
+                    const hasDot = tid === 'format' && Boolean(this.state.selectedTile);
+                    const tip =
+                      m.id === 'templates'
+                        ? `Templates (${(this.state.appTemplates || []).length + this.state.templates.length})`
+                        : m.id === 'queries'
+                          ? `Queries${(this.state.currentApp?.queries || []).length ? ` (${this.state.currentApp.queries.length})` : ''}`
+                          : m.label;
+                    return `<button class="cp-tab cp-dock-tab-btn ${isAct ? 'active' : ''}" data-tab="${tid}" data-tab-edge="${edge}" title="${esc(tip)}" aria-label="${esc(tip)}">${m.icon}${
+                      hasDot ? '<span class="cp-dock-tab-dot"></span>' : ''
+                    }</button>`;
+                  })
+                  .join('')}
+              </div><span class="cp-dock-sep" aria-hidden="true"></span>`
+            : '';
         dockEl.dataset.activeTab = actTab;
         dockEl.innerHTML = `
           <div class="cp-dock-resizer cp-dock-resizer-${edge}" data-resize-edge="${edge}" title="Drag to resize panel"></div>
-          ${
-            edgeTabs.length > 1
-              ? `<div class="cp-tabs">
-                  ${edgeTabs
-                    .map((tid) => {
-                      const m = this._tabMeta(tid);
-                      const isAct = actTab === tid;
-                      const selDot = tid === 'format' && this.state.selectedTile ? ' •' : '';
-                      const shortLbl =
-                        m.id === 'templates'
-                          ? `Tpl (${(this.state.appTemplates || []).length + this.state.templates.length})`
-                          : m.id === 'queries'
-                            ? `Queries${(this.state.currentApp?.queries || []).length ? ` (${this.state.currentApp.queries.length})` : ''}`
-                            : m.label;
-                      return `<button class="cp-tab ${isAct ? 'active' : ''}" data-tab="${tid}" data-tab-edge="${edge}" title="Open ${esc(m.label)}">${
-                        m.icon
-                      } ${shortLbl}${selDot}</button>`;
-                    })
-                    .join('')}
-                </div>`
-              : ''
-          }
           <div class="cp-pane-bar" data-dock-drag="${actTab}" title="Drag to redock on any side of the canvas or float">
             <span class="cp-pane-bar-title">⋮⋮ ${activeMeta.icon} ${esc(activeMeta.label)}</span>
-            ${this._renderDockControls(actTab, edge)}
+            <div class="cp-pane-bar-right">
+              ${multiTabIconsHtml}
+              ${this._renderDockControls(actTab, edge)}
+            </div>
           </div>
           ${this._renderTabBody(actTab, models, isGrid, dashId)}
         `;

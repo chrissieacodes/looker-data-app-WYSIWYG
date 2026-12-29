@@ -2065,13 +2065,12 @@ export class DataAppCopilot extends HTMLElement {
     try {
       const pkg = await this.sdk.prepareGithubExport(this.state.currentSlug);
       gs.audit = pkg.audit || null;
-      gs.screenshots = pkg.screenshots || [];
-      gs.selectedShots = gs.screenshots.map((s) => s.filename);
-      gs.captureError = pkg.captureError || '';
+      gs.screenshots = [];
+      gs.selectedShots = [];
+      gs.captureError = '';
       gs.hasServerToken = Boolean(pkg.hasServerToken);
       if (!gs.repo && pkg.defaultRepo) gs.repo = pkg.defaultRepo;
     } catch (err) {
-      gs.captureError = err.message;
       this.showToast(`GitHub export prep failed: ${err.message}`, 'error');
     } finally {
       gs.loading = false;
@@ -6656,7 +6655,7 @@ export class DataAppCopilot extends HTMLElement {
               <div>
                 <h3 style="margin:0;">⇪ Export Data App to GitHub</h3>
                 <div style="font-size:12px;color:#64748b;margin-top:2px;">
-                  Packages <code>app.js</code>, generated <code>README.md</code>, and PNG screenshots of every tab after a proprietary-data safety audit.
+                  Packages <code>app.js</code> and a generated <code>README.md</code> after a proprietary-data safety audit.
                 </div>
               </div>
               <button id="cp-modal-close" class="cp-mini-btn">✕</button>
@@ -6665,7 +6664,7 @@ export class DataAppCopilot extends HTMLElement {
             ${
               gs.loading
                 ? `<div style="padding:26px 12px;text-align:center;color:#475569;font-size:13px;">
-                     Auditing <code>app.js</code> for secrets &amp; capturing clean View-Mode PNG screenshots of all tabs…
+                     Auditing <code>app.js</code> for secrets &amp; preparing GitHub export package…
                    </div>`
                 : `
                   <div style="border:1px solid ${
@@ -6710,46 +6709,6 @@ export class DataAppCopilot extends HTMLElement {
                     </label>
                   </div>
 
-                  <div>
-                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-                      <span class="cp-sec-label">Captured PNG Screenshots (${gs.screenshots.length}) — inspect before sharing</span>
-                      <button id="cp-gh-recapture" class="cp-mini-btn">↻ Re-capture PNGs</button>
-                    </div>
-                    ${
-                      gs.captureError
-                        ? `<div style="font-size:11.5px;color:#991b1b;background:#fef2f2;padding:8px;border-radius:8px;">${esc(
-                            gs.captureError
-                          )}</div>`
-                        : ''
-                    }
-                    ${
-                      gs.screenshots.length
-                        ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:10px;">
-                             ${gs.screenshots
-                               .map((s) => {
-                                 const checked = gs.selectedShots.includes(s.filename);
-                                 return `<label style="border:1.5px solid ${
-                                   checked ? '#4f46e5' : '#e2e8f0'
-                                 };border-radius:10px;overflow:hidden;background:#fff;cursor:pointer;display:flex;flex-direction:column;">
-                                   <img src="${esc(s.dataUrl)}" alt="${esc(
-                                   s.label
-                                 )}" style="width:100%;height:118px;object-fit:cover;object-position:top;border-bottom:1px solid #e2e8f0;display:block;" />
-                                   <div style="padding:6px 8px;display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:#0f172a;">
-                                     <input type="checkbox" class="cp-gh-shot-cb" data-fname="${esc(s.filename)}" ${
-                                   checked ? 'checked' : ''
-                                 } />
-                                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(
-                                       s.filename
-                                     )}">${esc(s.label)}</span>
-                                   </div>
-                                 </label>`;
-                               })
-                               .join('')}
-                           </div>`
-                        : `<div style="font-size:12px;color:#64748b;">No screenshots captured yet.</div>`
-                    }
-                  </div>
-
                   <div style="display:grid;grid-template-columns:minmax(0,1fr) 120px minmax(0,1fr);gap:8px;">
                     <div class="cp-field">
                       <label>GitHub Repository (owner/repo)</label>
@@ -6789,7 +6748,7 @@ export class DataAppCopilot extends HTMLElement {
                     gs.confirmedNoProprietary ? '#10b981' : '#cbd5e1'
                   };font-size:12.5px;font-weight:600;color:#0f172a;cursor:pointer;">
                     <input id="cp-gh-confirm-clean" type="checkbox" ${gs.confirmedNoProprietary ? 'checked' : ''} />
-                    <span>I confirm <code>app.js</code> and the selected PNG screenshots contain no proprietary or confidential data.</span>
+                    <span>I confirm <code>app.js</code> contains no proprietary or confidential data.</span>
                   </label>
 
                   ${

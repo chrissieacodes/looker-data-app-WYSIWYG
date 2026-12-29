@@ -2762,18 +2762,18 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({**pub, "app": build_app_summary(slug, app_path, history_prefix=ws["history_prefix"])})
                 return
 
-            # 11. GitHub Export — Step A: Proprietary Data Audit + Multi-Tab PNG Capture
+            # 11. GitHub Export — Step A: Proprietary Data Audit (PNG screenshot capture disabled for now)
             if path == "/api/copilot/github/prepare":
                 slug = str(body.get("slug") or "")
-                pkg = _prepare_github_package(slug, ws)
+                pkg = _prepare_github_package(slug, ws, capture_screenshots=bool(body.get("captureScreenshots", False)))
                 self._send_json(pkg)
                 return
 
-            # 12. GitHub Export — Download Sanitized .zip Bundle (app.js + README.md + tab PNGs)
+            # 12. GitHub Export — Download Sanitized .zip Bundle (app.js + README.md)
             if path == "/api/copilot/github/download-zip":
                 if not body.get("humanConfirmedNoProprietary"):
                     self._send_json(
-                        {"ok": False, "error": "Please confirm that app.js and the selected screenshots contain no proprietary data."},
+                        {"ok": False, "error": "Please confirm that app.js contains no proprietary data."},
                         status=400,
                     )
                     return
@@ -2805,7 +2805,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/copilot/github/push":
                 if not body.get("humanConfirmedNoProprietary"):
                     self._send_json(
-                        {"ok": False, "error": "Please confirm that app.js and the selected screenshots contain no proprietary data."},
+                        {"ok": False, "error": "Please confirm that app.js contains no proprietary data."},
                         status=400,
                     )
                     return
@@ -2862,17 +2862,17 @@ def _github_shot_dir(slug: str, ws: dict[str, Any]) -> Path:
 
 def _load_cached_shots(shot_dir: Path, selected_names: set[str]) -> list[dict[str, Any]]:
     shots: list[dict[str, Any]] = []
-    if not shot_dir.is_dir():
+    if not selected_names or not shot_dir.is_dir():
         return shots
     for p in sorted(shot_dir.glob("*.png")):
-        if selected_names and p.name not in selected_names:
+        if p.name not in selected_names:
             continue
         lbl = re.sub(r"^(?:overview|tab-\d+)-?", "", p.stem).replace("-", " ").title() or "Overview"
         shots.append({"filename": p.name, "label": lbl, "path": str(p)})
     return shots
 
 
-def _prepare_github_package(slug: str, ws: dict[str, Any]) -> dict[str, Any]:
+def _prepare_github_package(slug: str, ws: dict[str, Any], capture_screenshots: bool = False) -> dict[str, Any]:
     app_path = resolve_app_path(slug, apps_dir=ws["apps_dir"])
     if not app_path.is_file():
         raise ValueError(f"App '{slug}' not found.")
@@ -2883,17 +2883,18 @@ def _prepare_github_package(slug: str, ws: dict[str, Any]) -> dict[str, Any]:
     cap_error = ""
     screenshots: list[dict[str, Any]] = []
     tab_count = 0
-    try:
-        cap = github_export.capture_app_screenshots(
-            f"http://127.0.0.1:{_ACTIVE_PORT}",
-            slug,
-            preview_token=pt,
-            out_dir=shot_dir,
-        )
-        screenshots = cap.get("screenshots") or []
-        tab_count = cap.get("tabCount", 0)
-    except Exception as exc:
-        cap_error = str(exc)
+    if capture_screenshots:
+        try:
+            cap = github_export.capture_app_screenshots(
+                f"http://127.0.0.1:{_ACTIVE_PORT}",
+                slug,
+                preview_token=pt,
+                out_dir=shot_dir,
+            )
+            screenshots = cap.get("screenshots") or []
+            tab_count = cap.get("tabCount", 0)
+        except Exception as exc:
+            cap_error = str(exc)
 
     sanitized_src = github_export.sanitize_app_for_github(src)
     readme_preview = github_export.generate_readme_md(slug=slug, source=sanitized_src, screenshots=screenshots)

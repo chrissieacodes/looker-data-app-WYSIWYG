@@ -863,11 +863,16 @@ export class DataAppCopilot extends HTMLElement {
     const iframe = this.querySelector('#cp-live-frame');
     if (iframe && this.state.currentSlug) {
       this._mountedFrameKey = `${this.state.currentSlug}:${this.state.frameVersion}`;
-      iframe.src = this.sdk.getPreviewFrameUrl(this.state.currentSlug, {
-        editMode: this.state.editMode,
-        allowOverlap: this.state.allowOverlap,
-        frameVersion: this.state.frameVersion,
-      });
+      if (this.sdk.mode === 'looker-extension') {
+        this._mountSrcdocPreview(iframe, this.state.currentSlug, this._mountedFrameKey);
+      } else {
+        iframe.removeAttribute('srcdoc');
+        iframe.src = this.sdk.getPreviewFrameUrl(this.state.currentSlug, {
+          editMode: this.state.editMode,
+          allowOverlap: this.state.allowOverlap,
+          frameVersion: this.state.frameVersion,
+        });
+      }
     } else {
       this.render();
     }
@@ -1044,7 +1049,12 @@ export class DataAppCopilot extends HTMLElement {
 
   async handleLookerOAuthClick(sameTab = false) {
     try {
-      const res = await this.sdk.startLookerOAuthLogin({ sameTab });
+      const res = await this.sdk.startLookerOAuthLogin({
+        sameTab,
+        onOpened: () => {
+          this.showToast('Complete Looker sign-in in the new tab — this page will connect automatically.', 'info');
+        },
+      });
       if (res?.completed) {
         this.state.lookerAuthRequired = false;
         this.state.lookmlModels = [];

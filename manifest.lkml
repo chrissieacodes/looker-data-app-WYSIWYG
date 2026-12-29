@@ -49,11 +49,9 @@ application: data_app_copilot {
       "dashboard"
     ]
 
-    # OAuth2 endpoints for zero-cookie IAP Google OIDC + per-user Looker OAuth 2.0 PKCE
+    # OAuth2 endpoint for zero-cookie IAP Google OIDC (Looker OAuth opens via new_window_external_urls)
     oauth2_urls: [
-      "https://accounts.google.com/o/oauth2/v2/auth",
-      "https://looker.cloud-bi-opm.com/auth",
-      "https://looker.cloud-bi-opm.com/api/token"
+      "https://accounts.google.com/o/oauth2/v2/auth"
     ]
 
     # Cloud Run Agent Sidecar + gstatic runtime assets (called via serverProxy & preview iframe)

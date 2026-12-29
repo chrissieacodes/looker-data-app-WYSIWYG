@@ -160,6 +160,7 @@ def start_pkce_flow(
     base_url: str,
     redirect_uri: str,
     client_id: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     cid = (client_id or DEFAULT_OAUTH_CLIENT_ID).strip()
     clean_base = base_url.rstrip("/")
@@ -168,23 +169,26 @@ def start_pkce_flow(
     challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
 
     now = time.time()
+    rec_data: dict[str, Any] = {
+        "code_verifier": verifier,
+        "redirect_uri": redirect_uri,
+        "base_url": clean_base,
+        "client_id": cid,
+        "created_at": now,
+    }
+    if extra:
+        rec_data["extra"] = extra
     with _lock:
         # Evict expired pending PKCE states (>15 min)
         for k in [k for k, v in _pending_pkce.items() if now - v.get("created_at", 0) > 900]:
             _pending_pkce.pop(k, None)
-        _pending_pkce[state] = {
-            "code_verifier": verifier,
-            "redirect_uri": redirect_uri,
-            "base_url": clean_base,
-            "client_id": cid,
-            "created_at": now,
-        }
+        _pending_pkce[state] = rec_data
     # Also persist pending PKCE state if COPILOT_DATA_DIR is mounted (multi-instance Cloud Run safe!)
     d = _oauth_store_dir()
     if d:
         try:
             p = d / f"pkce_{re.sub(r'[^a-zA-Z0-9_-]', '', state)}.json"
-            p.write_text(json.dumps(_pending_pkce[state]), encoding="utf-8")
+            p.write_text(json.dumps(rec_data), encoding="utf-8")
         except Exception:
             pass
 
@@ -292,7 +296,120 @@ def exchange_code_for_session(code: str, state: str) -> dict[str, Any]:
         "user": user_info,
     }
     _save_session(sid, rec)
-    return {"sessionId": sid, "user": user_info}
+    return {"sessionId": sid, "user": user_info, "extra": pkce.get("extra") or {}}
+
+
+# ---------------------------------------------------------------------------
+# Cookie-Free Looker Extension OAuth Handoff (Multi-Instance Safe)
+# ---------------------------------------------------------------------------
+
+_ext_handoffs: dict[str, dict[str, Any]] = {}
+
+
+def _handoff_file(hid: str) -> Path | None:
+    d = _oauth_store_dir()
+    if not d:
+        return None
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", str(hid or ""))
+    return (d / f"handoff_{safe}.json") if safe else None
+
+
+def create_ext_handoff(iap_email: str = "") -> str:
+    hid = secrets.token_urlsafe(24)
+    now = time.time()
+    rec = {
+        "handoff_id": hid,
+        "iap_email": (iap_email or "").strip().lower(),
+        "created_at": now,
+        "ready": False,
+        "sessionId": "",
+        "user": None,
+    }
+    with _lock:
+        for k in [k for k, v in _ext_handoffs.items() if now - v.get("created_at", 0) > 600]:
+            _ext_handoffs.pop(k, None)
+        _ext_handoffs[hid] = rec
+    p = _handoff_file(hid)
+    if p:
+        try:
+            p.write_text(json.dumps(rec), encoding="utf-8")
+        except Exception:
+            pass
+    return hid
+
+
+def complete_ext_handoff(hid: str, session_id: str, user: dict[str, Any]) -> bool:
+    if not hid:
+        return False
+    rec = None
+    with _lock:
+        rec = _ext_handoffs.get(hid)
+    p = _handoff_file(hid)
+    if rec is None and p and p.is_file():
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            rec = None
+    if not rec:
+        return False
+    rec["ready"] = True
+    rec["sessionId"] = session_id
+    rec["user"] = user
+    rec["completed_at"] = time.time()
+    with _lock:
+        _ext_handoffs[hid] = rec
+    if p:
+        try:
+            p.write_text(json.dumps(rec), encoding="utf-8")
+        except Exception:
+            pass
+    return True
+
+
+def poll_ext_handoff(hid: str, caller_iap_email: str = "") -> dict[str, Any]:
+    if not hid:
+        return {"ok": False, "expired": True}
+    rec = None
+    p = _handoff_file(hid)
+    # Prefer shared file on multi-instance Cloud Run so callback written on instance B is visible on instance A
+    if p and p.is_file():
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            rec = None
+    if rec is None:
+        with _lock:
+            rec = _ext_handoffs.get(hid)
+    if not rec or (time.time() - rec.get("created_at", 0)) > 600:
+        with _lock:
+            _ext_handoffs.pop(hid, None)
+        if p and p.is_file():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        return {"ok": False, "expired": True}
+    expected_email = (rec.get("iap_email") or "").strip().lower()
+    actual_email = (caller_iap_email or "").strip().lower()
+    if expected_email and actual_email and expected_email != actual_email:
+        raise PermissionError("OAuth handoff belongs to a different signed-in user.")
+    if not rec.get("ready"):
+        return {"ok": True, "ready": False}
+    # Single-use consumption once ready
+    result = {
+        "ok": True,
+        "ready": True,
+        "sessionId": rec.get("sessionId") or "",
+        "user": rec.get("user"),
+    }
+    with _lock:
+        _ext_handoffs.pop(hid, None)
+    if p and p.is_file():
+        try:
+            p.unlink()
+        except Exception:
+            pass
+    return result
 
 
 def adopt_token_session(
@@ -334,7 +451,120 @@ def adopt_token_session(
         "user": user_info,
     }
     _save_session(sid, rec)
-    return {"sessionId": sid, "user": user_info}
+    return {"sessionId": sid, "user": user_info, "extra": pkce.get("extra") or {}}
+
+
+# ---------------------------------------------------------------------------
+# Cookie-Free Looker Extension OAuth Handoff (Multi-Instance Safe)
+# ---------------------------------------------------------------------------
+
+_ext_handoffs: dict[str, dict[str, Any]] = {}
+
+
+def _handoff_file(hid: str) -> Path | None:
+    d = _oauth_store_dir()
+    if not d:
+        return None
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", str(hid or ""))
+    return (d / f"handoff_{safe}.json") if safe else None
+
+
+def create_ext_handoff(iap_email: str = "") -> str:
+    hid = secrets.token_urlsafe(24)
+    now = time.time()
+    rec = {
+        "handoff_id": hid,
+        "iap_email": (iap_email or "").strip().lower(),
+        "created_at": now,
+        "ready": False,
+        "sessionId": "",
+        "user": None,
+    }
+    with _lock:
+        for k in [k for k, v in _ext_handoffs.items() if now - v.get("created_at", 0) > 600]:
+            _ext_handoffs.pop(k, None)
+        _ext_handoffs[hid] = rec
+    p = _handoff_file(hid)
+    if p:
+        try:
+            p.write_text(json.dumps(rec), encoding="utf-8")
+        except Exception:
+            pass
+    return hid
+
+
+def complete_ext_handoff(hid: str, session_id: str, user: dict[str, Any]) -> bool:
+    if not hid:
+        return False
+    rec = None
+    with _lock:
+        rec = _ext_handoffs.get(hid)
+    p = _handoff_file(hid)
+    if rec is None and p and p.is_file():
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            rec = None
+    if not rec:
+        return False
+    rec["ready"] = True
+    rec["sessionId"] = session_id
+    rec["user"] = user
+    rec["completed_at"] = time.time()
+    with _lock:
+        _ext_handoffs[hid] = rec
+    if p:
+        try:
+            p.write_text(json.dumps(rec), encoding="utf-8")
+        except Exception:
+            pass
+    return True
+
+
+def poll_ext_handoff(hid: str, caller_iap_email: str = "") -> dict[str, Any]:
+    if not hid:
+        return {"ok": False, "expired": True}
+    rec = None
+    p = _handoff_file(hid)
+    # Prefer shared file on multi-instance Cloud Run so callback written on instance B is visible on instance A
+    if p and p.is_file():
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            rec = None
+    if rec is None:
+        with _lock:
+            rec = _ext_handoffs.get(hid)
+    if not rec or (time.time() - rec.get("created_at", 0)) > 600:
+        with _lock:
+            _ext_handoffs.pop(hid, None)
+        if p and p.is_file():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        return {"ok": False, "expired": True}
+    expected_email = (rec.get("iap_email") or "").strip().lower()
+    actual_email = (caller_iap_email or "").strip().lower()
+    if expected_email and actual_email and expected_email != actual_email:
+        raise PermissionError("OAuth handoff belongs to a different signed-in user.")
+    if not rec.get("ready"):
+        return {"ok": True, "ready": False}
+    # Single-use consumption once ready
+    result = {
+        "ok": True,
+        "ready": True,
+        "sessionId": rec.get("sessionId") or "",
+        "user": rec.get("user"),
+    }
+    with _lock:
+        _ext_handoffs.pop(hid, None)
+    if p and p.is_file():
+        try:
+            p.unlink()
+        except Exception:
+            pass
+    return result
 
 
 def get_valid_session(sid: str) -> tuple[str | None, dict[str, Any] | None]:

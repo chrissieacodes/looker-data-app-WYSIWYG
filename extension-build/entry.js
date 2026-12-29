@@ -58,12 +58,14 @@ async function boot() {
       let googleOAuthClientId = '';
       try {
         backendUrl = (await extensionSDK.userAttributeGetItem('copilot_backend_url')) || '';
-      } catch (_e) {
+      } catch (uaErr) {
+        console.warn('[copilot] copilot_backend_url read failed:', uaErr?.message || uaErr);
         backendUrl = '';
       }
       try {
         googleOAuthClientId = (await extensionSDK.userAttributeGetItem('copilot_google_oauth_client_id')) || '';
-      } catch (_e) {
+      } catch (uaErr) {
+        console.warn('[copilot] copilot_google_oauth_client_id read failed:', uaErr?.message || uaErr);
         googleOAuthClientId = '';
       }
       if (!backendUrl) {

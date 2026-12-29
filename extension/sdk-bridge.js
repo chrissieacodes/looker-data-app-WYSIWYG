@@ -24,7 +24,7 @@ export class CopilotSdkBridge {
     this.status = null;
     this.previewToken = '';
     this.saveTemplateHeader = '';
-    this.transport = 'fetch'; // 'fetch' (local / standalone) | 'serverProxy' (Looker Extension zero-cookie path)
+    this.transport = 'fetch'; // 'fetch' (local / standalone) | 'fetchProxy' (Looker Extension zero-cookie path) | 'serverProxy'
     this.iapAuthRequired = false;
     this.iapAuthMode = 'cookie'; // 'oauth2' (Looker Extension zero-cookie IAP ID token) | 'cookie'
     this.googleOAuthClientId = '';
@@ -33,6 +33,7 @@ export class CopilotSdkBridge {
     this.lookerSessionId = '';
     this.lookerAuthRequired = false;
     this.oauthUser = null;
+    this._oauthPollTimer = null;
   }
 
   _decodeJwtExp(jwt) {
@@ -164,13 +165,15 @@ export class CopilotSdkBridge {
     if (this.mode === 'looker-extension' && this.backendBaseUrl) {
       // Zero-cookie Looker Extension path: when Google OAuth Client ID is configured in IAP
       // `programmatic_clients`, authenticate via Looker's native `oauth2Authenticate` and route
-      // ALL calls through `extensionSDK.serverProxy` with `Authorization: Bearer <id_token>`!
+      // ALL calls through `extensionSDK.fetchProxy` with `Authorization: Bearer <id_token>`!
+      // Using `fetchProxy` avoids Looker's `/api/internal/extension/external_api_proxy/` 404s
+      // completely (works identically in Dev Mode and Production, with zero third-party cookies).
       if (this.googleOAuthClientId) {
-        this.transport = 'serverProxy';
+        this.transport = 'fetchProxy';
         this.iapAuthMode = 'oauth2';
         if (!this._hasValidGoogleIdToken()) {
           this.iapAuthRequired = true;
-          const e = new Error('Sign in with Google to connect this Looker Extension to Cloud Run (IAP).');
+          const e = new Error('Sign in with Google to connect Data App Copilot.');
           e.isIapAuthRequired = true;
           throw e;
         }
@@ -182,16 +185,17 @@ export class CopilotSdkBridge {
           this.googleIdTokenExp = 0;
           await this._saveExtStorage('cp_google_id_token', '');
           this.iapAuthRequired = true;
-          const e = new Error(err?.message || 'Google Cloud IAP session expired. Please sign in again.');
+          const e = new Error(err?.message || 'Google sign-in expired. Please sign in again.');
           e.isIapAuthRequired = true;
           throw e;
         }
       } else {
-        // Fallback when `copilot_google_oauth_client_id` is not set yet: try serverProxy first
-        // (works for non-IAP backends), then direct fetch (works if third-party cookies allowed).
+        // Fallback when `copilot_google_oauth_client_id` is not set yet: avoid calling Looker's
+        // `serverProxy` against Cloud Run (which 404s in Dev Mode) and try `fetchProxy` / `fetch`.
         this.iapAuthMode = 'cookie';
+        const isCloudRun = /\.run\.app($|\/)/i.test(this.backendBaseUrl);
         try {
-          this.transport = 'serverProxy';
+          this.transport = isCloudRun ? 'fetchProxy' : 'serverProxy';
           this.status = await this.request('/api/copilot/status');
           this.iapAuthRequired = false;
         } catch (_proxyErr) {
@@ -202,7 +206,7 @@ export class CopilotSdkBridge {
           } catch (fetchErr) {
             this.transport = 'fetch';
             this.iapAuthRequired = true;
-            const e = new Error('Google Cloud IAP sign-in required to connect to the Data App Copilot backend.');
+            const e = new Error('Sign in with Google to connect Data App Copilot.');
             e.isIapAuthRequired = true;
             e.cause = fetchErr;
             throw e;
@@ -249,57 +253,64 @@ export class CopilotSdkBridge {
     }
     this.googleIdToken = idToken;
     this.googleIdTokenExp = this._decodeJwtExp(idToken);
-    this.transport = 'serverProxy';
+    this.transport = 'fetchProxy';
     this.iapAuthRequired = false;
     await this._saveExtStorage('cp_google_id_token', idToken);
     return { completed: true, idToken };
   }
 
-  async startLookerOAuthLogin({ sameTab = false } = {}) {
-    // Inside Looker Extension Framework: run Looker's native PKCE flow (ZERO cookies!)
+  cancelLookerOAuthPoll() {
+    if (this._oauthPollTimer) {
+      clearTimeout(this._oauthPollTimer);
+      this._oauthPollTimer = null;
+    }
+  }
+
+  async startLookerOAuthLogin({ sameTab = false, onOpened = null } = {}) {
+    // Inside Looker Extension Framework: use cookie-free one-time handoff polling so we never call
+    // Looker's `oauth2Authenticate` on Looker's own origin (which Looker's host explicitly forbids).
     if (this.mode === 'looker-extension' && this.extensionSDK) {
-      const baseUrl = String(this.status?.instanceUrl || 'https://looker.cloud-bi-opm.com').replace(/\/$/, '');
-      const clientId = String(this.status?.oauthClientId || 'data-app-copilot').trim();
-      const authResp = await this.extensionSDK.oauth2Authenticate(
-        `${baseUrl}/auth`,
-        {
-          client_id: clientId,
-          response_type: 'code',
-          code_challenge_method: 'S256',
-          scope: 'cors_api',
-        },
-        'GET'
-      );
-      const code = String(authResp?.code || '').trim();
-      if (!code) {
-        throw new Error('Looker OAuth sign-in did not return an authorization code.');
+      this.cancelLookerOAuthPoll();
+      const started = await this.request('/auth/looker/ext-login-start', { method: 'POST', body: {} });
+      const handoffId = String(started?.handoffId || '').trim();
+      const authorizeUrl = String(started?.authorizeUrl || '').trim();
+      if (!handoffId || !authorizeUrl) {
+        throw new Error('Backend did not return a Looker OAuth handoff URL. Redeploy Cloud Run with the latest backend.');
       }
-      const tokResp = await this.extensionSDK.oauth2ExchangeCodeForToken(`${baseUrl}/api/token`, {
-        grant_type: 'authorization_code',
-        client_id: clientId,
-        code,
+      this.openExternalUrl(authorizeUrl);
+      if (typeof onOpened === 'function') onOpened();
+
+      const deadline = Date.now() + 180000;
+      return await new Promise((resolve, reject) => {
+        const pollOnce = async () => {
+          if (Date.now() > deadline) {
+            this._oauthPollTimer = null;
+            reject(new Error('Looker sign-in timed out. Please try again.'));
+            return;
+          }
+          try {
+            const res = await this.request(`/auth/looker/ext-login-poll?handoff=${encodeURIComponent(handoffId)}`);
+            if (res?.ready && res?.sessionId) {
+              this._oauthPollTimer = null;
+              this.lookerSessionId = String(res.sessionId).trim();
+              this.oauthUser = res.user || null;
+              this.lookerAuthRequired = false;
+              await this._saveExtStorage('cp_looker_sid', this.lookerSessionId);
+              resolve({ completed: true, user: this.oauthUser });
+              return;
+            }
+            if (res?.expired) {
+              this._oauthPollTimer = null;
+              reject(new Error('Looker sign-in session expired. Please try again.'));
+              return;
+            }
+          } catch (_err) {
+            // Keep polling across transient hiccups until deadline
+          }
+          this._oauthPollTimer = setTimeout(pollOnce, 1200);
+        };
+        this._oauthPollTimer = setTimeout(pollOnce, 1200);
       });
-      let tokBody = tokResp?.body !== undefined ? tokResp.body : tokResp;
-      if (typeof tokBody === 'string') {
-        tokBody = JSON.parse(tokBody || '{}');
-      }
-      const accessToken = String(tokBody?.access_token || '').trim();
-      if (!accessToken) {
-        throw new Error(tokBody?.error_description || tokBody?.error || 'Looker token exchange failed.');
-      }
-      const adopted = await this.request('/auth/looker/adopt-token', {
-        method: 'POST',
-        body: {
-          access_token: accessToken,
-          refresh_token: String(tokBody?.refresh_token || ''),
-          expires_in: Number(tokBody?.expires_in || 3600),
-        },
-      });
-      this.lookerSessionId = String(adopted?.sessionId || '').trim();
-      this.oauthUser = adopted?.user || null;
-      this.lookerAuthRequired = false;
-      await this._saveExtStorage('cp_looker_sid', this.lookerSessionId);
-      return { completed: true, user: this.oauthUser };
     }
 
     const url = `${this.backendBaseUrl}/auth/looker/login`;
@@ -361,47 +372,45 @@ export class CopilotSdkBridge {
       ...(options.headers || {}),
     };
 
-    // Looker Extension serverProxy path (zero third-party cookies; attaches Google IAP Bearer ID token
-    // and cookie-free Looker OAuth session header `X-Copilot-Looker-Session`)
+    // Looker Extension zero-cookie proxy path (`fetchProxy` primary, avoiding serverProxy 404s!)
     if (
       this.mode === 'looker-extension' &&
-      this.transport === 'serverProxy' &&
+      (this.transport === 'fetchProxy' || this.transport === 'serverProxy') &&
       this.extensionSDK &&
       this.backendBaseUrl
     ) {
       const proxyHeaders = { ...headers };
       if (this.googleIdToken) {
         // Cloud Run Direct IAP validates this Bearer ID token and sets X-Goog-Authenticated-User-Email.
-        // Omit createSecretKeyTag when using IAP Bearer auth so Looker's external_api_proxy works in
-        // BOTH Dev Mode and Production (secret key tags require a deployed production manifest!).
         proxyHeaders.Authorization = `Bearer ${this.googleIdToken}`;
-      } else {
+      } else if (this.transport === 'serverProxy') {
         proxyHeaders['X-Copilot-Secret'] = this.extensionSDK.createSecretKeyTag('copilot_shared_secret');
       }
       if (this.lookerSessionId) {
         proxyHeaders['X-Copilot-Looker-Session'] = this.lookerSessionId;
       }
+      const initPayload = {
+        method,
+        headers: proxyHeaders,
+      };
+      if (bodyObj !== undefined) {
+        initPayload.body = JSON.stringify(bodyObj);
+      }
+
       let resp;
-      try {
-        resp = await this.extensionSDK.serverProxy(`${this.backendBaseUrl}${path}`, {
-          method,
-          headers: proxyHeaders,
-          body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
-        });
-      } catch (proxyErr) {
-        // Fallback: if Looker's internal external_api_proxy returns 404 (e.g., extension only in Dev Mode
-        // or proxy disabled), retry through Looker host `fetchProxy` with Bearer ID token (zero cookies!).
-        if (this.googleIdToken && typeof this.extensionSDK.fetchProxy === 'function') {
-          resp = await this.extensionSDK.fetchProxy(`${this.backendBaseUrl}${path}`, {
-            method,
-            headers: proxyHeaders,
-            body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
-          });
-        } else {
-          throw proxyErr;
+      if (this.transport === 'fetchProxy' && typeof this.extensionSDK.fetchProxy === 'function') {
+        resp = await this.extensionSDK.fetchProxy(`${this.backendBaseUrl}${path}`, initPayload);
+      } else {
+        resp = await this.extensionSDK.serverProxy(`${this.backendBaseUrl}${path}`, initPayload);
+      }
+
+      const respHeaders = {};
+      if (resp?.headers && typeof resp.headers === 'object') {
+        for (const [k, v] of Object.entries(resp.headers)) {
+          respHeaders[String(k).toLowerCase()] = String(v);
         }
       }
-      const rawBody = resp.body;
+      const rawBody = resp?.body;
       let data = {};
       let isNonJson = false;
       if (typeof rawBody === 'string') {
@@ -418,12 +427,9 @@ export class CopilotSdkBridge {
       } else if (rawBody && typeof rawBody === 'object') {
         data = rawBody;
       }
-      if (isNonJson) {
-        const e = new Error(
-          typeof rawBody === 'string' && rawBody.trim().startsWith('Invalid IAP')
-            ? rawBody.trim().slice(0, 180)
-            : `Cloud Run IAP rejected request (HTTP ${resp.status}) — please sign in with Google.`
-        );
+
+      const handleIapExpired = async (msg) => {
+        const e = new Error(msg);
         e.isIapAuthRequired = true;
         if (this.googleIdToken) {
           this.googleIdToken = '';
@@ -433,15 +439,50 @@ export class CopilotSdkBridge {
         this.iapAuthRequired = true;
         if (typeof this.onIapAuthRequired === 'function') this.onIapAuthRequired();
         throw e;
+      };
+
+      const handleLookerExpired = async (msg) => {
+        const e = new Error(msg);
+        e.isLookerAuthRequired = true;
+        this.lookerSessionId = '';
+        await this._saveExtStorage('cp_looker_sid', '');
+        this.lookerAuthRequired = true;
+        if (typeof this.onLookerAuthRequired === 'function') this.onLookerAuthRequired();
+        throw e;
+      };
+
+      if (isNonJson) {
+        await handleIapExpired(
+          typeof rawBody === 'string' && rawBody.trim().startsWith('Invalid IAP')
+            ? rawBody.trim().slice(0, 180)
+            : `Google sign-in required (HTTP ${resp?.status || 401}).`
+        );
       }
-      if (!resp.ok) {
-        const e = new Error(data.error || data.message || `Backend HTTP ${resp.status}`);
-        if (data.lookerAuthRequired) {
-          e.isLookerAuthRequired = true;
-          this.lookerSessionId = '';
-          await this._saveExtStorage('cp_looker_sid', '');
-          if (typeof this.onLookerAuthRequired === 'function') this.onLookerAuthRequired();
+
+      if (!resp?.ok) {
+        if (data.lookerAuthRequired || respHeaders['x-copilot-auth-error'] === 'looker') {
+          await handleLookerExpired(data.error || data.message || 'Sign in with Looker to continue.');
         }
+        // Looker's `fetchProxy` drops response bodies on non-2xx responses (`resp.body === undefined`).
+        // Distinguish Cloud Run IAP 401 from Looker OAuth 401 cleanly!
+        if (resp?.status === 401) {
+          if (path === '/api/copilot/status' || respHeaders['x-goog-iap-generated-response'] === 'true') {
+            await handleIapExpired('Google sign-in expired. Please sign in again.');
+          }
+          // Probe /api/copilot/status once to distinguish IAP expiry vs Looker OAuth expiry
+          if (!options._isAuthProbe) {
+            try {
+              const probe = await this.request('/api/copilot/status', { _isAuthProbe: true });
+              if (probe?.lookerAuthRequired) {
+                await handleLookerExpired('Sign in with Looker to continue.');
+              }
+            } catch (probeErr) {
+              if (probeErr?.isIapAuthRequired) throw probeErr;
+            }
+          }
+          await handleIapExpired('Authentication required. Please sign in again.');
+        }
+        const e = new Error(data.error || data.message || `Backend HTTP ${resp?.status || 'error'}`);
         throw e;
       }
       return data;

@@ -1245,6 +1245,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, X-Copilot-Client, X-Copilot-Secret, X-Copilot-Preview-Token, X-Copilot-Looker-Session, X-Looker-User-Id, X-Looker-Access-Token, X-Looker-Save-Template, X-Github-Token",
         )
+        self.send_header("Access-Control-Expose-Headers", "X-Copilot-Auth-Error")
         self.send_header("Vary", "Origin")
 
     def _resolved_public_host(self) -> str:
@@ -1363,6 +1364,8 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
         raw = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self._cors_headers()
+        if isinstance(obj, dict) and obj.get("lookerAuthRequired"):
+            self.send_header("X-Copilot-Auth-Error", "looker")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
@@ -1441,6 +1444,9 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 ex = looker_oauth.exchange_code_for_session(code, state)
                 sid = ex["sessionId"]
                 user = ex["user"]
+                handoff_id = str((ex.get("extra") or {}).get("handoff_id") or "").strip()
+                if handoff_id:
+                    looker_oauth.complete_ext_handoff(handoff_id, sid, user)
                 cookie_parts = [
                     f"cp_looker_sid={sid}",
                     "Path=/",
@@ -1450,6 +1456,18 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 ]
                 if self._is_https_request():
                     cookie_parts.append("Secure")
+                if handoff_id:
+                    sub_copy = f"Signed in as <strong>{user.get('display_name') or 'Looker User'}</strong>. You can close this tab and return to Looker."
+                    redirect_js = "setTimeout(() => { try { window.close(); } catch (e) {} }, 400);"
+                else:
+                    sub_copy = f"Signed in as <strong>{user.get('display_name') or 'Looker User'}</strong>. Returning to Data App Copilot…"
+                    redirect_js = f"""const payload = {{ type: 'copilot:looker-oauth-done', user: {json.dumps(user)} }};
+    if (window.opener) {{
+      try {{ window.opener.postMessage(payload, window.location.origin); }} catch (e) {{}}
+      setTimeout(() => {{ try {{ window.close(); }} catch (e) {{}} }}, 350);
+    }} else {{
+      setTimeout(() => {{ window.location.replace('/'); }}, 350);
+    }}"""
                 done_html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1467,16 +1485,10 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
   <div class="card">
     <div class="ok">✓</div>
     <h2>Connected to Looker</h2>
-    <p>Signed in as <strong>{user.get('display_name') or 'Looker User'}</strong>. Returning to Data App Copilot…</p>
+    <p>{sub_copy}</p>
   </div>
   <script>
-    const payload = {{ type: 'copilot:looker-oauth-done', user: {json.dumps(user)} }};
-    if (window.opener) {{
-      try {{ window.opener.postMessage(payload, window.location.origin); }} catch (e) {{}}
-      setTimeout(() => {{ try {{ window.close(); }} catch (e) {{}} }}, 350);
-    }} else {{
-      setTimeout(() => {{ window.location.replace('/'); }}, 350);
-    }}
+    {redirect_js}
   </script>
 </body>
 </html>"""
@@ -1570,6 +1582,12 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if not self._check_auth():
+                return
+
+            if path == "/auth/looker/ext-login-poll":
+                hid = (qs.get("handoff") or [""])[0].strip()
+                res = looker_oauth.poll_ext_handoff(hid, caller_iap_email=self._iap_user())
+                self._send_json(res)
                 return
 
             ws = self._workspace()
@@ -1835,7 +1853,15 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
 
             body = self._read_json()
 
-            # 0. Cookie-free Looker Extension OAuth token adoption (verified against Looker /api/4.0/user)
+            # 0. Cookie-free Looker Extension OAuth token adoption & popup handoff
+            if path == "/auth/looker/ext-login-start":
+                cfg = get_config()
+                redirect_uri = self._oauth_redirect_uri()
+                hid = looker_oauth.create_ext_handoff(iap_email=self._iap_user())
+                flow = looker_oauth.start_pkce_flow(cfg["base_url"], redirect_uri, extra={"handoff_id": hid})
+                self._send_json({"ok": True, "handoffId": hid, "authorizeUrl": flow["authorizeUrl"]})
+                return
+
             if path == "/auth/looker/adopt-token":
                 cfg = get_config()
                 ex = looker_oauth.adopt_token_session(

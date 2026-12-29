@@ -2553,6 +2553,29 @@ export class DataAppCopilot extends HTMLElement {
     this.render();
   }
 
+  _panelToggleSvg(edge = 'right', isOpen = true) {
+    const e = edge === 'left' || edge === 'top' || edge === 'bottom' ? edge : 'right';
+    let inner = '';
+    if (e === 'left') {
+      inner = `<line x1="6.5" y1="3" x2="6.5" y2="15" />${
+        isOpen ? '<rect x="2.5" y="3.5" width="4" height="11" rx="1" fill="currentColor" fill-opacity="0.24" stroke="none" />' : ''
+      }`;
+    } else if (e === 'top') {
+      inner = `<line x1="2" y1="7.2" x2="16" y2="7.2" />${
+        isOpen ? '<rect x="2.5" y="3.5" width="13" height="3.7" rx="1" fill="currentColor" fill-opacity="0.24" stroke="none" />' : ''
+      }`;
+    } else if (e === 'bottom') {
+      inner = `<line x1="2" y1="10.8" x2="16" y2="10.8" />${
+        isOpen ? '<rect x="2.5" y="10.8" width="13" height="3.7" rx="1" fill="currentColor" fill-opacity="0.24" stroke="none" />' : ''
+      }`;
+    } else {
+      inner = `<line x1="11.5" y1="3" x2="11.5" y2="15" />${
+        isOpen ? '<rect x="11.5" y="3.5" width="4" height="11" rx="1" fill="currentColor" fill-opacity="0.24" stroke="none" />' : ''
+      }`;
+    }
+    return `<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="2.2" />${inner}</svg>`;
+  }
+
   _renderDockControls(tabId, curLoc) {
     if (curLoc === 'float') {
       const edges = [
@@ -2572,11 +2595,15 @@ export class DataAppCopilot extends HTMLElement {
         </div>
       `;
     }
-    const collapseSym = curLoc === 'right' ? '›' : curLoc === 'left' ? '‹' : curLoc === 'top' ? '▴' : '▾';
+    const isHorizontal = curLoc === 'top' || curLoc === 'bottom';
+    const toggleBtn = `<button class="cp-dock-icon cp-dock-toggle-btn" data-collapse-edge="${curLoc}" title="Hide ${curLoc} panel" aria-label="Hide ${curLoc} panel">${this._panelToggleSvg(
+      curLoc,
+      true
+    )}</button>`;
+    const undockBtn = `<button class="cp-dock-icon" data-undock-tab="${tabId}" title="Undock as floating window" aria-label="Undock panel">⤢</button>`;
     return `
       <div class="cp-dock-btns">
-        <button class="cp-dock-icon" data-undock-tab="${tabId}" title="Undock as floating window">⤢</button>
-        <button class="cp-dock-icon" data-collapse-edge="${curLoc}" title="Collapse panel" style="font-size:15px;">${collapseSym}</button>
+        ${isHorizontal ? `${toggleBtn}${undockBtn}` : `${undockBtn}${toggleBtn}`}
       </div>
     `;
   }
@@ -3630,11 +3657,13 @@ export class DataAppCopilot extends HTMLElement {
         .cp-rail-btn.rail-primary { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; font-weight: 700; }
         .cp-dock-btns { display: inline-flex; align-items: center; gap: 2px; }
         .cp-dock-icon {
-          width: 22px; height: 22px; border-radius: 5px; border: 1px solid transparent; background: transparent;
-          color: #64748b; font-size: 11px; font-weight: 700; cursor: pointer; display: grid; place-items: center; padding: 0;
+          width: 26px; height: 26px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+          color: #475569; font-size: 12px; font-weight: 700; cursor: pointer; display: grid; place-items: center; padding: 0;
         }
         .cp-dock-icon:hover { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
         .cp-dock-icon.active { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; }
+        .cp-dock-toggle-btn { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; }
+        .cp-dock-toggle-btn:hover { background: #e0e7ff; border-color: #a5b4fc; color: #312e81; }
         .cp-dock-zones {
           position: absolute; inset: 0; z-index: 600; pointer-events: none; display: none;
         }
@@ -3705,20 +3734,24 @@ export class DataAppCopilot extends HTMLElement {
           background: #ffffff; border-left: 1px solid #e2e8f0; display: flex; flex-direction: column; min-height: 0;
         }
         .cp-tabs {
-          display: flex; align-items: stretch; border-bottom: 1px solid #e2e8f0; background: #f8fafc;
+          display: flex; align-items: stretch; justify-content: flex-start;
+          overflow-x: auto; scrollbar-width: none;
+          border-bottom: 1px solid #e2e8f0; background: #f8fafc;
         }
+        .cp-tabs::-webkit-scrollbar { display: none; }
         .cp-tab {
-          flex: 1; height: 40px; border: none; background: transparent; font-size: 11px; font-weight: 600;
-          color: #64748b; cursor: pointer; border-bottom: 2px solid transparent; padding: 0 3px;
-          display: inline-flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap;
+          flex: 0 0 auto; height: 38px; border: none; background: transparent; font-size: 11.5px; font-weight: 600;
+          color: #64748b; cursor: pointer; border-bottom: 2px solid transparent; padding: 0 11px;
+          display: inline-flex; align-items: center; justify-content: flex-start; text-align: left; gap: 5px; white-space: nowrap;
         }
         .cp-tab.active { color: #1a73e8; border-bottom-color: #1a73e8; background: #fff; }
         .cp-tab.floating { color: #0f766e; background: #f0fdfa; }
         .cp-pane-bar {
-          display: flex; align-items: center; justify-content: space-between; gap: 6px;
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
           padding: 5px 10px; border-bottom: 1px solid #f1f5f9; background: #ffffff; flex: 0 0 auto;
           cursor: grab; user-select: none;
         }
+        .cp-pane-bar.cp-pane-bar-horiz { justify-content: flex-start; }
         .cp-pane-bar:active { cursor: grabbing; }
         .cp-pane-bar-title { font-size: 11.5px; font-weight: 700; color: #334155; display: inline-flex; align-items: center; gap: 5px; }
         .cp-undock-btn {
@@ -4278,13 +4311,7 @@ export class DataAppCopilot extends HTMLElement {
 
       const agentEdgeTop = this._panelDockOf('agent');
       const agentOpenTop = agentEdgeTop === 'float' || !Boolean(this.state.edgeCollapsed?.[agentEdgeTop]);
-      const panelToggleSvg = `
-        <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="2" y="3" width="14" height="12" rx="2.2" />
-          <line x1="11.5" y1="3" x2="11.5" y2="15" />
-          ${agentOpenTop ? '<rect x="11.5" y="3.5" width="4" height="11" rx="1" fill="currentColor" fill-opacity="0.22" stroke="none" />' : ''}
-        </svg>
-      `;
+      const panelToggleSvg = this._panelToggleSvg(agentEdgeTop === 'float' ? 'right' : agentEdgeTop, agentOpenTop);
 
       topbar.innerHTML = `
         <div class="cp-group">
@@ -4558,9 +4585,11 @@ export class DataAppCopilot extends HTMLElement {
         if (isCollapsed) {
           dockEl.style.flexBasis = '';
           dockEl.dataset.activeTab = '';
-          const expandSym = edge === 'left' ? '›' : edge === 'right' ? '‹' : edge === 'top' ? '▾' : '▴';
           dockEl.innerHTML = `
-            <button class="cp-rail-btn rail-primary" data-expand-edge="${edge}" title="Expand ${edge} panel">${expandSym}</button>
+            <button class="cp-rail-btn rail-primary" data-expand-edge="${edge}" title="Show ${edge} panel" aria-label="Show ${edge} panel">${this._panelToggleSvg(
+              edge,
+              false
+            )}</button>
             ${edgeTabs
               .map((tid) => {
                 const m = this._tabMeta(tid);
@@ -4575,6 +4604,7 @@ export class DataAppCopilot extends HTMLElement {
         if (sz) dockEl.style.flexBasis = `${sz}px`;
 
         const activeMeta = this._tabMeta(actTab);
+        const isHorizEdge = edge === 'top' || edge === 'bottom';
         dockEl.dataset.activeTab = actTab;
         dockEl.innerHTML = `
           <div class="cp-dock-resizer cp-dock-resizer-${edge}" data-resize-edge="${edge}" title="Drag to resize panel"></div>
@@ -4600,9 +4630,12 @@ export class DataAppCopilot extends HTMLElement {
                 </div>`
               : ''
           }
-          <div class="cp-pane-bar" data-dock-drag="${actTab}" title="Drag to redock on any side of the canvas or float">
-            <span class="cp-pane-bar-title">⋮⋮ ${activeMeta.icon} ${esc(activeMeta.label)}</span>
-            ${this._renderDockControls(actTab, edge)}
+          <div class="cp-pane-bar ${isHorizEdge ? 'cp-pane-bar-horiz' : ''}" data-dock-drag="${actTab}" title="Drag to redock on any side of the canvas or float">
+            ${
+              isHorizEdge
+                ? `${this._renderDockControls(actTab, edge)}<span class="cp-pane-bar-title">⋮⋮ ${activeMeta.icon} ${esc(activeMeta.label)}</span>`
+                : `<span class="cp-pane-bar-title">⋮⋮ ${activeMeta.icon} ${esc(activeMeta.label)}</span>${this._renderDockControls(actTab, edge)}`
+            }
           </div>
           ${this._renderTabBody(actTab, models, isGrid, dashId)}
         `;
@@ -5374,6 +5407,92 @@ export class DataAppCopilot extends HTMLElement {
             : ''
         }
 
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+            <span class="cp-sec-label">Charts (Drag onto Canvas)</span>
+            <div style="display:flex;gap:4px;">
+              <button id="cp-drop-empty-btn" class="cp-mini-btn" style="height:22px;font-size:10.5px;" title="Place an empty chart tile onto the canvas">+ Empty</button>
+              <button id="cp-suggest-chart-btn" class="cp-mini-btn cp-mini-indigo" style="height:22px;font-size:10.5px;" title="Let Gemini suggest fields for this chart type">✦ AI Suggest</button>
+            </div>
+          </div>
+          <div class="cp-viz-grid" style="grid-template-columns:repeat(3,1fr);">
+            ${vizOpts
+              .map(
+                ([v, lbl]) =>
+                  `<button class="cp-viz-btn ${!db.customVizId && db.vizType === v ? 'active' : ''}" draggable="true" data-viz="${v}" data-viz-label="${esc(
+                    lbl
+                  )}" title="Drag onto canvas to start empty, or click to select">${lbl}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="cp-data-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span class="cp-sec-label">Custom Visualizations (${customVizList.length})</span>
+            <button id="cp-paste-viz-btn" class="cp-mini-btn ${
+              db.pickerMode === 'paste-viz-lookml' ? 'cp-mini-indigo' : ''
+            }" title="Paste a LookML visualization: { ... } block">+ Paste LookML</button>
+          </div>
+          ${
+            db.pickerMode === 'paste-viz-lookml'
+              ? `<div class="cp-picker-box">
+                   <input id="cp-cviz-label" class="cp-sel-input" style="width:100%;height:28px;" placeholder="Optional label (auto-detected from LookML)" />
+                   <textarea id="cp-cviz-lookml" rows="4" style="width:100%;border:1px solid #cbd5e1;border-radius:7px;padding:6px;font-family:ui-monospace,monospace;font-size:11px;" placeholder='visualization: {\n  id: "my-custom-viz"\n  label: "My Custom Viz"\n  url: "https://..."\n}'></textarea>
+                   <div style="display:flex;justify-content:flex-end;gap:5px;">
+                     <button id="cp-picker-close" class="cp-mini-btn">Cancel</button>
+                     <button id="cp-cviz-save-go" class="cp-mini-btn cp-mini-indigo">Save LookML Viz</button>
+                   </div>
+                 </div>`
+              : ''
+          }
+          <div class="cp-src-pills">
+            ${
+              customVizList.length
+                ? customVizList
+                    .map(
+                      (v) =>
+                        `<button class="cp-src-pill sub ${
+                          db.customVizId === v.id ? 'active' : ''
+                        }" data-custom-viz="${esc(v.id)}" title="${esc(v.description || v.id)}">✦ ${esc(
+                          v.label
+                        )}</button>`
+                    )
+                    .join('')
+                : `<span style="font-size:11px;color:#64748b;">Checking installed Looker custom visualizations…</span>`
+            }
+          </div>
+          ${
+            activeCustomViz
+              ? `<div style="font-size:11px;color:#334155;background:#ffffff;border:1px solid #dbe2ee;border-radius:8px;padding:7px 8px;display:flex;flex-direction:column;gap:5px;">
+                   <div><strong>${esc(activeCustomViz.label)}</strong> · <span style="color:#64748b;">${esc(
+                     activeCustomViz.recommendedFields || 'LookML Custom Viz'
+                   )}</span></div>
+                   <div style="color:#475569;">${esc(activeCustomViz.description || '')}</div>
+                   <div style="display:flex;gap:6px;align-items:center;">
+                     <button id="cp-toggle-viz-lookml" class="cp-mini-btn" style="height:22px;font-size:10.5px;">${
+                       db.showVizLookml ? 'Hide LookML' : 'Inspect LookML'
+                     }</button>
+                     ${
+                       activeCustomViz.source === 'user-lookml'
+                         ? `<button id="cp-del-custom-viz" data-del-cviz="${esc(
+                             activeCustomViz.id
+                           )}" class="cp-mini-btn cp-mini-danger" style="height:22px;font-size:10.5px;margin-left:auto;">Delete</button>`
+                         : ''
+                     }
+                   </div>
+                   ${
+                     db.showVizLookml && activeCustomViz.manifestLookml
+                       ? `<pre class="cp-pre" style="max-height:110px;font-size:10px;">${esc(
+                           activeCustomViz.manifestLookml
+                         )}</pre>`
+                       : ''
+                   }
+                 </div>`
+              : ''
+          }
+        </div>
+
         ${
           totalPicked > 0
             ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:6px 8px;font-size:11px;color:#166534;">
@@ -5531,92 +5650,6 @@ export class DataAppCopilot extends HTMLElement {
               </div>
             `
         }
-
-        <div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
-            <span class="cp-sec-label">Charts (Drag onto Canvas)</span>
-            <div style="display:flex;gap:4px;">
-              <button id="cp-drop-empty-btn" class="cp-mini-btn" style="height:22px;font-size:10.5px;" title="Place an empty chart tile onto the canvas">+ Empty</button>
-              <button id="cp-suggest-chart-btn" class="cp-mini-btn cp-mini-indigo" style="height:22px;font-size:10.5px;" title="Let Gemini suggest fields for this chart type">✦ AI Suggest</button>
-            </div>
-          </div>
-          <div class="cp-viz-grid" style="grid-template-columns:repeat(3,1fr);">
-            ${vizOpts
-              .map(
-                ([v, lbl]) =>
-                  `<button class="cp-viz-btn ${!db.customVizId && db.vizType === v ? 'active' : ''}" draggable="true" data-viz="${v}" data-viz-label="${esc(
-                    lbl
-                  )}" title="Drag onto canvas to start empty, or click to select">${lbl}</button>`
-              )
-              .join('')}
-          </div>
-        </div>
-
-        <div class="cp-data-card">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-            <span class="cp-sec-label">Custom Visualizations (${customVizList.length})</span>
-            <button id="cp-paste-viz-btn" class="cp-mini-btn ${
-              db.pickerMode === 'paste-viz-lookml' ? 'cp-mini-indigo' : ''
-            }" title="Paste a LookML visualization: { ... } block">+ Paste LookML</button>
-          </div>
-          ${
-            db.pickerMode === 'paste-viz-lookml'
-              ? `<div class="cp-picker-box">
-                   <input id="cp-cviz-label" class="cp-sel-input" style="width:100%;height:28px;" placeholder="Optional label (auto-detected from LookML)" />
-                   <textarea id="cp-cviz-lookml" rows="4" style="width:100%;border:1px solid #cbd5e1;border-radius:7px;padding:6px;font-family:ui-monospace,monospace;font-size:11px;" placeholder='visualization: {\n  id: "my-custom-viz"\n  label: "My Custom Viz"\n  url: "https://..."\n}'></textarea>
-                   <div style="display:flex;justify-content:flex-end;gap:5px;">
-                     <button id="cp-picker-close" class="cp-mini-btn">Cancel</button>
-                     <button id="cp-cviz-save-go" class="cp-mini-btn cp-mini-indigo">Save LookML Viz</button>
-                   </div>
-                 </div>`
-              : ''
-          }
-          <div class="cp-src-pills">
-            ${
-              customVizList.length
-                ? customVizList
-                    .map(
-                      (v) =>
-                        `<button class="cp-src-pill sub ${
-                          db.customVizId === v.id ? 'active' : ''
-                        }" data-custom-viz="${esc(v.id)}" title="${esc(v.description || v.id)}">✦ ${esc(
-                          v.label
-                        )}</button>`
-                    )
-                    .join('')
-                : `<span style="font-size:11px;color:#64748b;">Checking installed Looker custom visualizations…</span>`
-            }
-          </div>
-          ${
-            activeCustomViz
-              ? `<div style="font-size:11px;color:#334155;background:#ffffff;border:1px solid #dbe2ee;border-radius:8px;padding:7px 8px;display:flex;flex-direction:column;gap:5px;">
-                   <div><strong>${esc(activeCustomViz.label)}</strong> · <span style="color:#64748b;">${esc(
-                     activeCustomViz.recommendedFields || 'LookML Custom Viz'
-                   )}</span></div>
-                   <div style="color:#475569;">${esc(activeCustomViz.description || '')}</div>
-                   <div style="display:flex;gap:6px;align-items:center;">
-                     <button id="cp-toggle-viz-lookml" class="cp-mini-btn" style="height:22px;font-size:10.5px;">${
-                       db.showVizLookml ? 'Hide LookML' : 'Inspect LookML'
-                     }</button>
-                     ${
-                       activeCustomViz.source === 'user-lookml'
-                         ? `<button id="cp-del-custom-viz" data-del-cviz="${esc(
-                             activeCustomViz.id
-                           )}" class="cp-mini-btn cp-mini-danger" style="height:22px;font-size:10.5px;margin-left:auto;">Delete</button>`
-                         : ''
-                     }
-                   </div>
-                   ${
-                     db.showVizLookml && activeCustomViz.manifestLookml
-                       ? `<pre class="cp-pre" style="max-height:110px;font-size:10px;">${esc(
-                           activeCustomViz.manifestLookml
-                         )}</pre>`
-                       : ''
-                   }
-                 </div>`
-              : ''
-          }
-        </div>
 
         <div style="display:flex;gap:6px;align-items:center;">
           <input id="cp-data-title" class="cp-sel-input" style="flex:1;height:30px;" placeholder="Optional tile title…" value="${esc(

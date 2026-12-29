@@ -1,0 +1,16 @@
+{
+  "name": "looker-data-app-copilot-extension",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bundler for Looker Data App Copilot Looker Extension (bundle.js)",
+  "scripts": {
+    "build": "ESBUILD_BIN=./node_modules/@esbuild/linux-x64/bin/esbuild; [ -x \"$ESBUILD_BIN\" ] || ESBUILD_BIN=esbuild; \"$ESBUILD_BIN\" entry.js --bundle --format=iife --platform=browser --target=es2020 --minify --outfile=../extension/bundle.js --define:process.env.COPILOT_BACKEND_URL='\"http://localhost:8775\"'"
+  },
+  "dependencies": {
+    "@looker/extension-sdk": "^24.18.0",
+    "@looker/sdk": "^24.18.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

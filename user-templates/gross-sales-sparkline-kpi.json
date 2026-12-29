@@ -1,0 +1,21 @@
+{
+  "id": "gross-sales-sparkline-kpi",
+  "name": "Gross Sales Sparkline KPI",
+  "description": "A KPI card showing Gross Sales with a sparkline, styled for the Merchandising Atelier.",
+  "tag": "app-kpi",
+  "sourceApp": "thelook-merchandising-atelier",
+  "model": "thelook_prod",
+  "explore": "order_items",
+  "fields": [
+    "order_items.created_month",
+    "order_items.total_sale_price"
+  ],
+  "slots": [],
+  "defaultSize": {
+    "w": 24,
+    "h": 20
+  },
+  "snippet": "<app-kpi\n            id=\"kpi-gross-sales\"\n            looker-model=\"thelook_prod\"\n            explore=\"order_items\"\n            label=\"Gross Sales\"\n            subtitle=\"12-Mo. Bookings\"\n            format=\"usd\"\n            sparkline\n            sparkline-agg=\"sum\"\n            color=\"var(--atelier-terracotta)\"\n            .query=${{\n              fields: ['order_items.created_month', 'order_items.total_sale_price'],\n              sorts: ['order_items.created_month desc'],\n              limit: '12',\n            }}\n            .filters=${effectiveFilters}\n          ></app-kpi>",
+  "css": "",
+  "savedAt": "2026-12-28T21:08:17.999551Z"
+}

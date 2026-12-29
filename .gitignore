@@ -1,0 +1,23 @@
+# Secrets & credentials (NEVER commit)
+data-apps-config.json
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+
+# Separate LookML extension git repo (tracks data-apps-agent-studio)
+looker-extension/
+
+# Build & runtime artifacts
+extension-build/node_modules/
+extension/bundle.js
+__pycache__/
+*.pyc
+*.pyo
+export-cache/
+workspaces/
+.oauth/
+.history/
+.DS_Store

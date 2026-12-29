@@ -1,0 +1,10 @@
+# Exclude build toolchain, caches, and separate extension git folder from Cloud Run builds
+extension-build/
+export-cache/
+looker-extension/
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+*.log
+.DS_Store
+.git/

@@ -110,12 +110,13 @@ export class DataAppCopilot extends HTMLElement {
         format: 'right',
         queries: 'right',
         templates: 'right',
+        preview: 'bottom',
       },
       activeEdgeTab: {
         left: '',
         right: 'agent',
         top: '',
-        bottom: '',
+        bottom: 'preview',
       },
       edgeCollapsed: {
         left: false,
@@ -127,7 +128,7 @@ export class DataAppCopilot extends HTMLElement {
         left: 360,
         right: 380,
         top: 265,
-        bottom: 265,
+        bottom: 300,
       },
       undockedTabs: {}, // { [tabId]: { x, y, w, h, z } }
       undockTopZ: 520,
@@ -205,7 +206,27 @@ export class DataAppCopilot extends HTMLElement {
         title: '',
         color: '#4f46e5',
         busy: false,
-        preview: { open: false, loading: false, rows: [], fields: [], model: '', explore: '', error: '' },
+        preview: {
+          open: false,
+          loading: false,
+          rows: [],
+          fields: [],
+          model: '',
+          explore: '',
+          filters: {},
+          sorts: [],
+          title: '',
+          limit: 50,
+          durationMs: 0,
+          viewMode: 'table', // 'table' | 'stats' | 'sql'
+          search: '',
+          sortCol: '',
+          sortDir: 'desc',
+          sql: '',
+          sqlLoading: false,
+          sqlError: '',
+          error: '',
+        },
       },
       modal: null, // null | 'import' | 'new-app' | 'republish' | 'template-name' | 'skills' | 'github-export'
       newAppState: {
@@ -629,59 +650,281 @@ export class DataAppCopilot extends HTMLElement {
     }
   }
 
-  async runDataPreview(toggleIfOpen = false) {
+  async runDataPreview(toggleIfOpen = false, customSpec = null) {
     const db = this.state.dataBuilder;
-    if (toggleIfOpen && db.preview.open && !db.preview.loading) {
-      db.preview.open = false;
-      this.render();
+    const prev = db.preview || {};
+    if (toggleIfOpen && !customSpec && prev.open && !prev.loading) {
+      this.closeDataPreview();
       return;
     }
-    const model = db.activeModel;
-    const compat = this._computeCompatibleExplores(model);
-    const expObj =
-      (db.activeExplore ? compat.find((e) => this._expName(e) === db.activeExplore) : null) ||
-      compat[0] ||
-      db.modelSchemas[model]?.explores?.[0];
-    const explore = this._expName(expObj);
-    if (!model || !explore) {
-      this.showToast('Select a LookML model & explore first to preview data.', 'info');
-      return;
+
+    let model = '';
+    let explore = '';
+    let fields = [];
+    let filters = {};
+    let sorts = [];
+    let title = '';
+    const limit = Number(customSpec?.limit || prev.limit || 50);
+
+    if (customSpec && customSpec.model && customSpec.explore) {
+      model = String(customSpec.model);
+      explore = String(customSpec.explore);
+      fields = Array.isArray(customSpec.fields) ? [...customSpec.fields] : [];
+      filters = customSpec.filters && typeof customSpec.filters === 'object' ? { ...customSpec.filters } : {};
+      sorts = Array.isArray(customSpec.sorts) ? [...customSpec.sorts] : [];
+      title = String(customSpec.title || '');
+    } else if (!toggleIfOpen && prev.open && prev.model && prev.explore && (prev.fields || []).length && !db.selectedDims.length && !db.selectedMeasures.length) {
+      // Refreshing an already-loaded preview (e.g. from a chart or Queries card)
+      model = prev.model;
+      explore = prev.explore;
+      fields = [...prev.fields];
+      filters = { ...(prev.filters || {}) };
+      sorts = [...(prev.sorts || [])];
+      title = prev.title || '';
+    } else {
+      model = db.activeModel;
+      const compat = this._computeCompatibleExplores(model);
+      const expObj =
+        (db.activeExplore ? compat.find((e) => this._expName(e) === db.activeExplore) : null) ||
+        compat[0] ||
+        db.modelSchemas[model]?.explores?.[0];
+      explore = this._expName(expObj);
+      if (!model || !explore) {
+        this.showToast('Select a LookML model & explore first to preview data.', 'info');
+        return;
+      }
+      fields = [...db.selectedDims, ...db.selectedMeasures];
+      if (!fields.length) {
+        const sampleDims = (expObj?.dimensions || []).slice(0, 4).map((d) => d.name);
+        const sampleMeas = (expObj?.measures || []).slice(0, 3).map((m) => m.name);
+        fields = [...sampleDims, ...sampleMeas];
+      }
     }
-    let fields = [...db.selectedDims, ...db.selectedMeasures];
-    if (!fields.length) {
-      const sampleDims = (expObj?.dimensions || []).slice(0, 3).map((d) => d.name);
-      const sampleMeas = (expObj?.measures || []).slice(0, 2).map((m) => m.name);
-      fields = [...sampleDims, ...sampleMeas];
-    }
+
     if (!fields.length) {
       this.showToast('No previewable fields found in this explore.', 'info');
       return;
     }
-    db.preview = { open: true, loading: true, rows: [], fields, model, explore, error: '' };
+
+    db.preview = {
+      ...prev,
+      open: true,
+      loading: true,
+      rows: [],
+      fields,
+      model,
+      explore,
+      filters,
+      sorts,
+      title,
+      limit,
+      durationMs: 0,
+      sql: '',
+      sqlLoading: false,
+      sqlError: '',
+      error: '',
+    };
+    this.focusPanel('preview', false);
     this.render();
+
+    const t0 = performance.now();
     try {
-      const rows = await this.sdk.previewData({ model, explore, fields, limit: 8 });
+      const rows = await this.sdk.previewData({ model, explore, fields, filters, sorts, limit });
+      const durationMs = Math.max(1, Math.round(performance.now() - t0));
       db.preview = {
+        ...db.preview,
         open: true,
         loading: false,
         rows: Array.isArray(rows) ? rows : [],
-        fields,
-        model,
-        explore,
+        durationMs,
         error: '',
       };
     } catch (err) {
       db.preview = {
+        ...db.preview,
         open: true,
         loading: false,
         rows: [],
-        fields,
-        model,
-        explore,
+        durationMs: Math.max(1, Math.round(performance.now() - t0)),
         error: err.message || 'Data preview failed',
       };
     }
     this.render();
+  }
+
+  closeDataPreview() {
+    const db = this.state.dataBuilder;
+    if (db?.preview) db.preview.open = false;
+    if (this.state.undockedTabs?.preview) {
+      const u = { ...this.state.undockedTabs };
+      delete u.preview;
+      this.state.undockedTabs = u;
+    }
+    const edge = this.state.panelDocks?.preview || 'bottom';
+    if (this.state.activeEdgeTab?.[edge] === 'preview') {
+      const rem = this._tabsOnEdge(edge);
+      this.state.activeEdgeTab = { ...(this.state.activeEdgeTab || {}), [edge]: rem[0] || '' };
+    }
+    this.render();
+  }
+
+  async loadDataPreviewSql() {
+    const pv = this.state.dataBuilder?.preview;
+    if (!pv || !pv.model || !pv.explore || !(pv.fields || []).length) return;
+    if (pv.sql || pv.sqlLoading) return;
+    pv.sqlLoading = true;
+    pv.sqlError = '';
+    this.render();
+    try {
+      const res = await this.sdk.getQuerySql({
+        model: pv.model,
+        explore: pv.explore,
+        fields: pv.fields,
+        filters: pv.filters || {},
+        sorts: pv.sorts || [],
+        limit: String(pv.limit || 50),
+      });
+      pv.sql = res?.sql || '';
+    } catch (err) {
+      pv.sqlError = err.message || 'Could not fetch SQL';
+    } finally {
+      pv.sqlLoading = false;
+      this.render();
+    }
+  }
+
+  exportDataPreviewCsv() {
+    const pv = this.state.dataBuilder?.preview;
+    if (!pv || !(pv.fields || []).length) return;
+    const rows = this._getFilteredSortedPreviewRows();
+    if (!rows.length) {
+      this.showToast('No rows to export.', 'info');
+      return;
+    }
+    const escCsv = (val) => {
+      if (val === null || val === undefined) return '';
+      const s = String(val);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = pv.fields.map((f) => escCsv(f)).join(',');
+    const body = rows.map((r) => pv.fields.map((f) => escCsv(r[f])).join(',')).join('\n');
+    const blob = new Blob([`${header}\n${body}\n`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(pv.explore || 'data-preview').replace(/[^a-z0-9_-]+/gi, '_')}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    this.showToast(`Exported ${rows.length} rows to CSV`, 'success');
+  }
+
+  _getFilteredSortedPreviewRows() {
+    const pv = this.state.dataBuilder?.preview;
+    if (!pv || !Array.isArray(pv.rows)) return [];
+    const fields = pv.fields || [];
+    const q = String(pv.search || '').trim().toLowerCase();
+    let list = q
+      ? pv.rows.filter((row) =>
+          fields.some((f) => {
+            const v = row[f];
+            return v !== null && v !== undefined && String(v).toLowerCase().includes(q);
+          })
+        )
+      : [...pv.rows];
+    if (pv.sortCol) {
+      const col = pv.sortCol;
+      const mult = pv.sortDir === 'asc' ? 1 : -1;
+      list.sort((a, b) => {
+        const av = a[col];
+        const bv = b[col];
+        if (av === null || av === undefined) return 1;
+        if (bv === null || bv === undefined) return -1;
+        const an = typeof av === 'number' ? av : Number(av);
+        const bn = typeof bv === 'number' ? bv : Number(bv);
+        if (!Number.isNaN(an) && !Number.isNaN(bn) && av !== '' && bv !== '') {
+          return (an - bn) * mult;
+        }
+        return String(av).localeCompare(String(bv)) * mult;
+      });
+    }
+    return list;
+  }
+
+  _computePreviewColumnProfiles(rows, fields) {
+    return (fields || []).map((f) => {
+      let nonNull = 0;
+      let numCount = 0;
+      let min = Infinity;
+      let max = -Infinity;
+      let sum = 0;
+      const freq = new Map();
+      for (const r of rows || []) {
+        const v = r[f];
+        if (v === null || v === undefined || v === '') continue;
+        nonNull++;
+        const key = String(v);
+        freq.set(key, (freq.get(key) || 0) + 1);
+        const n = typeof v === 'number' ? v : Number(v);
+        if (!Number.isNaN(n) && typeof v !== 'boolean') {
+          numCount++;
+          if (n < min) min = n;
+          if (n > max) max = n;
+          sum += n;
+        }
+      }
+      const isNum = nonNull > 0 && numCount / nonNull >= 0.8;
+      const topVals = [...freq.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([val, cnt]) => `${val} (${cnt})`);
+      const total = (rows || []).length;
+      return {
+        field: f,
+        shortName: f.split('.').pop().replace(/_/g, ' '),
+        isNum,
+        nonNull,
+        nullPct: total ? Math.round(((total - nonNull) / total) * 100) : 0,
+        completeness: total ? Math.round((nonNull / total) * 100) : 0,
+        distinct: freq.size,
+        min: isNum && min !== Infinity ? min : null,
+        max: isNum && max !== -Infinity ? max : null,
+        avg: isNum && numCount ? sum / numCount : null,
+        sum: isNum && numCount ? sum : null,
+        topVals,
+      };
+    });
+  }
+
+  async handleCreateChartFromPreview() {
+    const pv = this.state.dataBuilder?.preview;
+    if (!pv || !pv.model || !pv.explore || !(pv.fields || []).length) return;
+    const db = this.state.dataBuilder;
+    db.activeModel = pv.model;
+    db.activeExplore = pv.explore;
+    const profiles = this._computePreviewColumnProfiles(pv.rows, pv.fields);
+    const dims = profiles.filter((p) => !p.isNum).map((p) => p.field);
+    const meas = profiles.filter((p) => p.isNum).map((p) => p.field);
+    db.selectedDims = dims.length ? dims.slice(0, 2) : pv.fields.slice(0, 1);
+    db.selectedMeasures = meas.length ? meas.slice(0, 2) : pv.fields.slice(1, 2);
+    db.title = pv.title || `${pv.explore.replace(/_/g, ' ')} Overview`;
+    await this.handleAddDataTile('new');
+  }
+
+  handleAskGeminiAboutPreview() {
+    const pv = this.state.dataBuilder?.preview;
+    if (!pv || !pv.model || !pv.explore) return;
+    const fieldNames = (pv.fields || []).join(', ');
+    const prompt = `Using ${pv.model}.${pv.explore} with fields (${fieldNames}), analyze the previewed ${pv.rows.length} rows and add a crisp visualization highlighting the top takeaway.`;
+    this.focusPanel('agent', true);
+    requestAnimationFrame(() => {
+      const inp = this.querySelector('#cp-chat-input');
+      if (inp) {
+        inp.value = prompt;
+        inp.focus();
+      }
+    });
   }
 
   async handleAddEmptyChart(vizType = 'column', { targetX = null, targetY = null, title = '' } = {}) {
@@ -2457,7 +2700,14 @@ export class DataAppCopilot extends HTMLElement {
   }
 
   _tabsOnEdge(edge) {
-    const allTabs = ['agent', 'data', 'format', 'queries', 'templates'];
+    const allTabs = [
+      'agent',
+      'data',
+      'format',
+      'queries',
+      'templates',
+      ...(this.state.dataBuilder?.preview?.open ? ['preview'] : []),
+    ];
     return allTabs.filter((t) => this._panelDockOf(t) === edge);
   }
 
@@ -2628,16 +2878,22 @@ export class DataAppCopilot extends HTMLElement {
     let ghost = null;
     const meta = this._tabMeta(tabId);
 
-    const detectEdge = (cx, cy) => {
-      if (!stage) return null;
-      const r = stage.getBoundingClientRect();
-      if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
-      const edgeBandX = Math.min(120, r.width * 0.16);
-      const edgeBandY = Math.min(95, r.height * 0.18);
-      if (cx - r.left <= edgeBandX) return 'left';
-      if (r.right - cx <= edgeBandX) return 'right';
-      if (cy - r.top <= edgeBandY) return 'top';
-      if (r.bottom - cy <= edgeBandY) return 'bottom';
+    const detectEdge = (cx, cy, altKey = false) => {
+      if (altKey || !zones) return null;
+      const padMargin = 6;
+      for (const z of zones.querySelectorAll('.cp-dock-zone')) {
+        const zr = z.getBoundingClientRect();
+        if (
+          zr.width > 0 &&
+          zr.height > 0 &&
+          cx >= zr.left - padMargin &&
+          cx <= zr.right + padMargin &&
+          cy >= zr.top - padMargin &&
+          cy <= zr.bottom + padMargin
+        ) {
+          return z.dataset.dropEdge || null;
+        }
+      }
       return null;
     };
 
@@ -2659,7 +2915,7 @@ export class DataAppCopilot extends HTMLElement {
         if (fromDocked) {
           ghost = document.createElement('div');
           ghost.className = 'cp-drag-ghost-pill';
-          ghost.textContent = `${meta.icon} ${meta.label} — drop on any edge to dock, or middle to float`;
+          ghost.textContent = `${meta.icon} ${meta.label} — drop on a dock pill, or release anywhere to float`;
           document.body.appendChild(ghost);
         }
       }
@@ -2673,11 +2929,12 @@ export class DataAppCopilot extends HTMLElement {
         ghost.style.left = `${mv.clientX + 12}px`;
         ghost.style.top = `${mv.clientY + 12}px`;
       }
-      setHighlight(detectEdge(mv.clientX, mv.clientY));
+      setHighlight(detectEdge(mv.clientX, mv.clientY, mv.altKey));
     };
 
     const onUp = (up) => {
       if (iframe) iframe.style.pointerEvents = '';
+      const dropEdge = moved ? detectEdge(up.clientX, up.clientY, up.altKey) : null;
       if (zones) zones.classList.remove('visible');
       setHighlight(null);
       if (ghost) ghost.remove();
@@ -2685,7 +2942,6 @@ export class DataAppCopilot extends HTMLElement {
       window.removeEventListener('mouseup', onUp);
 
       if (!moved) return;
-      const dropEdge = detectEdge(up.clientX, up.clientY);
       if (dropEdge) {
         this.dockTab(tabId, dropEdge);
       } else if (fromDocked) {
@@ -2713,6 +2969,10 @@ export class DataAppCopilot extends HTMLElement {
     if (tabId === 'agent') return { id: 'agent', icon: '✦', label: 'Agent' };
     if (tabId === 'data') return { id: 'data', icon: '⊞', label: 'Data' };
     if (tabId === 'format') return { id: 'format', icon: '◐', label: 'Format' };
+    if (tabId === 'preview') {
+      const cnt = (this.state.dataBuilder?.preview?.rows || []).length;
+      return { id: 'preview', icon: '👁', label: cnt ? `Data Preview (${cnt})` : 'Data Preview' };
+    }
     if (tabId === 'queries') {
       const qn = (this.state.currentApp?.queries || []).length;
       return { id: 'queries', icon: '⌕', label: qn ? `Queries (${qn})` : 'Queries' };
@@ -2725,6 +2985,7 @@ export class DataAppCopilot extends HTMLElement {
     if (tabId === 'agent') return this.renderAgentPane(models, isGrid, dashId);
     if (tabId === 'data') return this.renderDataPane();
     if (tabId === 'format') return this.renderFormatPane();
+    if (tabId === 'preview') return this.renderDataPreviewPane();
     if (tabId === 'queries') return this.renderQueriesPane();
     return this.renderTemplatesPane();
   }
@@ -2876,7 +3137,8 @@ export class DataAppCopilot extends HTMLElement {
             }</button>
             ${
               t.exploreUrl || (t.model && t.explore && (t.fields || []).length)
-                ? `<button id="cp-fmt-explore-btn" class="cp-mini-btn cp-mini-indigo" title="Open this chart's exact query in Looker Explore">↗ Explore</button>`
+                ? `<button id="cp-fmt-preview-btn" class="cp-mini-btn cp-mini-indigo" title="Inspect this chart's live data rows, stats & SQL in the Data Preview workbench">👁 View Data</button>
+                   <button id="cp-fmt-explore-btn" class="cp-mini-btn cp-mini-indigo" title="Open this chart's exact query in Looker Explore">↗ Explore</button>`
                 : ''
             }
             <button id="cp-fmt-tpl-btn" class="cp-mini-btn">⧉ Template</button>
@@ -3669,21 +3931,69 @@ export class DataAppCopilot extends HTMLElement {
         }
         .cp-dock-zones.visible { display: block; }
         .cp-dock-zone {
-          position: absolute; border: 2px dashed rgba(26, 115, 232, 0.45);
-          background: rgba(26, 115, 232, 0.08); border-radius: 12px;
+          position: absolute; border: 1.5px solid rgba(26, 115, 232, 0.35);
+          background: rgba(255, 255, 255, 0.92); backdrop-filter: blur(8px);
+          border-radius: 999px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
           display: flex; align-items: center; justify-content: center;
-          transition: background 110ms ease, border-color 110ms ease;
+          transition: background 110ms ease, border-color 110ms ease, transform 110ms ease, box-shadow 110ms ease;
         }
         .cp-dock-zone span {
-          background: rgba(255, 255, 255, 0.94); color: #1d4ed8; font-size: 11.5px; font-weight: 700;
-          padding: 4px 10px; border-radius: 999px; border: 1px solid #bfdbfe; box-shadow: 0 2px 8px rgba(15,23,42,0.1);
+          color: #1d4ed8; font-size: 11.5px; font-weight: 700; white-space: nowrap;
         }
-        .cp-dock-zone.active { background: rgba(26, 115, 232, 0.22); border-color: #1a73e8; border-style: solid; }
-        .cp-dock-zone.active span { background: #1a73e8; color: #ffffff; border-color: #1a73e8; }
-        .cp-dz-left { top: 14px; bottom: 14px; left: 14px; width: 110px; }
-        .cp-dz-right { top: 14px; bottom: 14px; right: 14px; width: 110px; }
-        .cp-dz-top { top: 14px; left: 136px; right: 136px; height: 74px; }
-        .cp-dz-bottom { bottom: 14px; left: 136px; right: 136px; height: 74px; }
+        .cp-dock-zone.active {
+          background: #1a73e8; border-color: #1d4ed8;
+          box-shadow: 0 10px 28px rgba(26, 115, 232, 0.38);
+        }
+        .cp-dock-zone.active span { color: #ffffff; }
+        .cp-dz-top { top: 10px; left: 50%; transform: translateX(-50%); width: 152px; height: 34px; }
+        .cp-dz-bottom { bottom: 10px; left: 50%; transform: translateX(-50%); width: 164px; height: 34px; }
+        .cp-dz-left { left: 10px; top: 50%; transform: translateY(-50%); width: 118px; height: 38px; }
+        .cp-dz-right { right: 10px; top: 50%; transform: translateY(-50%); width: 122px; height: 38px; }
+        .cp-dz-top.active { transform: translateX(-50%) scale(1.05); }
+        .cp-dz-bottom.active { transform: translateX(-50%) scale(1.05); }
+        .cp-dz-left.active { transform: translateY(-50%) scale(1.05); }
+        .cp-dz-right.active { transform: translateY(-50%) scale(1.05); }
+        .cp-preview-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; background: #ffffff; }
+        .cp-preview-bar {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+          padding: 7px 12px; border-bottom: 1px solid #e2e8f0; background: #f8fafc; flex: 0 0 auto;
+        }
+        .cp-preview-grp { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .cp-preview-badge {
+          font-size: 11px; font-weight: 700; color: #1e40af; background: #eff6ff; border: 1px solid #bfdbfe;
+          padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+        }
+        .cp-preview-meta { font-size: 11px; font-weight: 600; color: #64748b; white-space: nowrap; }
+        .cp-preview-seg {
+          display: inline-flex; align-items: center; background: #e2e8f0; border-radius: 8px; padding: 2px; gap: 2px;
+        }
+        .cp-preview-seg-btn {
+          height: 24px; padding: 0 9px; border: none; border-radius: 6px; background: transparent;
+          color: #475569; font-size: 11px; font-weight: 600; cursor: pointer;
+        }
+        .cp-preview-seg-btn.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+        .cp-preview-scroll { flex: 1; min-height: 0; overflow: auto; background: #ffffff; }
+        .cp-preview-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+        .cp-preview-table thead th {
+          position: sticky; top: 0; z-index: 2; background: #f8fafc; border-bottom: 1px solid #cbd5e1;
+          padding: 6px 10px; text-align: left; font-weight: 700; color: #334155; white-space: nowrap;
+          cursor: pointer; user-select: none;
+        }
+        .cp-preview-table thead th:hover { background: #eff6ff; color: #1d4ed8; }
+        .cp-preview-table thead th.cp-num { text-align: right; }
+        .cp-preview-table tbody td {
+          padding: 5px 10px; border-bottom: 1px solid #f1f5f9; color: #0f172a; white-space: nowrap;
+          max-width: 240px; overflow: hidden; text-overflow: ellipsis;
+        }
+        .cp-preview-table tbody tr:hover td { background: #f8fafc; }
+        .cp-preview-table tbody td.cp-num { text-align: right; font-variant-numeric: tabular-nums; position: relative; }
+        .cp-preview-table tbody td.cp-row-idx { color: #94a3b8; font-size: 10.5px; text-align: right; width: 36px; background: #fcfdff; border-right: 1px solid #f1f5f9; }
+        .cp-num-bar {
+          position: absolute; right: 4px; top: 3px; bottom: 3px; background: rgba(59, 130, 246, 0.11);
+          border-radius: 3px; pointer-events: none;
+        }
+        .cp-null-pill { font-size: 10px; color: #94a3b8; font-style: italic; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+        .cp-col-type { font-size: 9.5px; font-weight: 700; color: #64748b; background: #e2e8f0; border-radius: 4px; padding: 1px 4px; margin-right: 5px; }
         .cp-drag-ghost-pill {
           position: fixed; z-index: 10000; pointer-events: none;
           background: #1e293b; color: #ffffff; font-size: 11.5px; font-weight: 600;
@@ -4525,7 +4835,7 @@ export class DataAppCopilot extends HTMLElement {
       const allEdges = ['left', 'right', 'top', 'bottom'];
 
       // Snapshot scroll positions across ALL 4 docks + floating windows BEFORE re-render so clicking never jumps to top!
-      const scrollSels = ['.cp-data-pane', '.cp-chat-feed', '.cp-tpl-list', '.cp-queries-list', '#cp-measures-list', '#cp-dims-list', '.cp-picker-list'];
+      const scrollSels = ['.cp-data-pane', '.cp-chat-feed', '.cp-tpl-list', '.cp-queries-list', '.cp-preview-scroll', '#cp-measures-list', '#cp-dims-list', '.cp-picker-list'];
       const captureScrolls = (container) => {
         const map = {};
         if (!container) return map;
@@ -5510,65 +5820,10 @@ export class DataAppCopilot extends HTMLElement {
 
         <div style="display:flex;align-items:center;gap:6px;">
           <input id="cp-data-search" class="cp-sel-input" style="flex:1;height:38px;padding:0 12px;font-size:13px;border-radius:10px;" placeholder="Search data" value="${esc(db.search)}" />
-          <button id="cp-data-preview-btn" class="cp-mini-btn ${
-            db.preview?.open ? 'cp-mini-indigo' : ''
-          }" style="height:38px;padding:0 10px;border-radius:10px;white-space:nowrap;" title="Preview live sample rows from Looker">👁 Preview</button>
+          <button id="cp-data-preview-btn" class="cp-mini-btn cp-mini-indigo" style="height:38px;padding:0 12px;border-radius:10px;white-space:nowrap;font-weight:700;" title="Open live Data Preview workbench (table, column stats, SQL & CSV)">${
+            db.preview?.open ? '👁 Preview Open' : '👁 Preview Data'
+          }</button>
         </div>
-
-        ${
-          db.preview?.open
-            ? `<div class="cp-data-card" style="padding:8px 10px;gap:6px;">
-                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                   <span class="cp-sec-label">Data Preview · ${esc(db.preview.explore || '')} (${db.preview.rows.length} rows)</span>
-                   <div style="display:flex;gap:4px;">
-                     <button id="cp-data-preview-refresh" class="cp-mini-btn" style="height:22px;font-size:10.5px;">↻ Refresh</button>
-                     <button id="cp-data-preview-close" class="cp-mini-btn" style="height:22px;font-size:10.5px;">✕</button>
-                   </div>
-                 </div>
-                 ${
-                   db.preview.loading
-                     ? `<div style="font-size:11.5px;color:#64748b;padding:8px 2px;">Querying Looker sample rows…</div>`
-                     : db.preview.error
-                       ? `<div style="font-size:11px;color:#991b1b;background:#fef2f2;border:1px solid #fecaca;border-radius:7px;padding:6px 8px;">${esc(
-                           db.preview.error
-                         )}</div>`
-                       : db.preview.rows.length
-                         ? `<div style="overflow:auto;max-height:175px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
-                              <table style="width:100%;border-collapse:collapse;font-size:11px;">
-                                <thead>
-                                  <tr style="background:#f8fafc;border-bottom:1px solid #e2e8f0;">
-                                    ${db.preview.fields
-                                      .map(
-                                        (f) =>
-                                          `<th title="${esc(f)}" style="text-align:left;padding:5px 7px;font-weight:700;color:#334155;white-space:nowrap;">${esc(
-                                            f.split('.').pop().replace(/_/g, ' ')
-                                          )}</th>`
-                                      )
-                                      .join('')}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  ${db.preview.rows
-                                    .map(
-                                      (row) => `<tr style="border-bottom:1px solid #f1f5f9;">
-                                        ${db.preview.fields
-                                          .map((f) => {
-                                            const v = row[f];
-                                            const s = v === null || v === undefined ? '—' : typeof v === 'number' ? Number(v.toFixed(2)).toLocaleString() : String(v);
-                                            return `<td style="padding:4px 7px;color:#0f172a;white-space:nowrap;max-width:140px;overflow:hidden;text-overflow:ellipsis;">${esc(s)}</td>`;
-                                          })
-                                          .join('')}
-                                      </tr>`
-                                    )
-                                    .join('')}
-                                </tbody>
-                              </table>
-                            </div>`
-                         : `<div style="font-size:11.5px;color:#64748b;padding:6px 2px;">No rows returned for these fields.</div>`
-                 }
-               </div>`
-            : ''
-        }
 
         ${
           db.loadingFields
@@ -5690,6 +5945,188 @@ export class DataAppCopilot extends HTMLElement {
               : ''
           }
         </div>
+      </div>
+    `;
+  }
+
+  renderDataPreviewPane() {
+    const pv = this.state.dataBuilder?.preview || {};
+    const fields = pv.fields || [];
+    const allRows = Array.isArray(pv.rows) ? pv.rows : [];
+    const rows = this._getFilteredSortedPreviewRows();
+    const profiles = this._computePreviewColumnProfiles(rows, fields);
+    const profMap = Object.fromEntries(profiles.map((p) => [p.field, p]));
+    const mode = pv.viewMode || 'table';
+    const filterCount = Object.keys(pv.filters || {}).length;
+
+    let bodyHtml = '';
+    if (pv.loading) {
+      bodyHtml = `<div style="padding:28px 18px;font-size:12.5px;color:#64748b;display:flex;align-items:center;gap:8px;">
+        <span>Querying live rows from <strong>${esc(pv.model)}.${esc(pv.explore)}</strong>…</span>
+      </div>`;
+    } else if (pv.error) {
+      bodyHtml = `<div style="margin:14px;padding:10px 12px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:12px;">${esc(
+        pv.error
+      )}</div>`;
+    } else if (mode === 'sql') {
+      bodyHtml = `
+        <div style="padding:12px 14px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="cp-sec-label">Looker-Generated SQL (${esc(pv.model)}.${esc(pv.explore)})</span>
+            ${
+              pv.sql
+                ? `<button id="cp-pv-copy-sql" class="cp-mini-btn cp-mini-indigo">Copy SQL</button>`
+                : ''
+            }
+          </div>
+          ${
+            pv.sqlLoading
+              ? `<div style="font-size:12px;color:#64748b;">Generating SQL from LookML…</div>`
+              : pv.sqlError
+                ? `<div style="font-size:12px;color:#991b1b;">${esc(pv.sqlError)}</div>`
+                : `<pre class="cp-pre" style="margin:0;max-height:none;font-size:11.5px;line-height:1.5;">${esc(
+                    pv.sql || 'Click SQL to load generated SQL.'
+                  )}</pre>`
+          }
+        </div>
+      `;
+    } else if (mode === 'stats') {
+      bodyHtml = `
+        <table class="cp-preview-table">
+          <thead>
+            <tr>
+              <th>Column</th>
+              <th>Type</th>
+              <th>Completeness</th>
+              <th class="cp-num">Distinct</th>
+              <th class="cp-num">Min</th>
+              <th class="cp-num">Avg</th>
+              <th class="cp-num">Max</th>
+              <th>Summary / Top Values</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${profiles
+              .map((p) => {
+                const fmtN = (n) => (n === null || n === undefined ? '—' : Number(n.toFixed(2)).toLocaleString());
+                return `<tr>
+                  <td title="${esc(p.field)}"><strong>${esc(p.shortName)}</strong> <span style="color:#94a3b8;font-size:10.5px;">${esc(
+                  p.field
+                )}</span></td>
+                  <td><span class="cp-col-type">${p.isNum ? '# Num' : 'Aa Text'}</span></td>
+                  <td>
+                    <div style="display:inline-flex;align-items:center;gap:6px;">
+                      <div style="width:54px;height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;">
+                        <div style="width:${p.completeness}%;height:100%;background:${p.completeness >= 95 ? '#10b981' : '#f59e0b'};"></div>
+                      </div>
+                      <span style="font-size:11px;color:#475569;">${p.completeness}%</span>
+                    </div>
+                  </td>
+                  <td class="cp-num">${p.distinct.toLocaleString()}</td>
+                  <td class="cp-num">${fmtN(p.min)}</td>
+                  <td class="cp-num">${fmtN(p.avg)}</td>
+                  <td class="cp-num">${fmtN(p.max)}</td>
+                  <td style="color:#475569;">${
+                    p.isNum ? `Sum: ${fmtN(p.sum)}` : esc(p.topVals.join(' · ') || '—')
+                  }</td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      `;
+    } else if (!rows.length) {
+      bodyHtml = `<div style="padding:26px 18px;font-size:12.5px;color:#64748b;">
+        ${allRows.length ? 'No preview rows match your filter.' : 'No rows returned for this LookML query.'}
+      </div>`;
+    } else {
+      bodyHtml = `
+        <table class="cp-preview-table">
+          <thead>
+            <tr>
+              <th style="width:36px;text-align:right;cursor:default;">#</th>
+              ${fields
+                .map((f) => {
+                  const p = profMap[f] || { shortName: f, isNum: false, distinct: 0 };
+                  const isSorted = pv.sortCol === f;
+                  const arrow = isSorted ? (pv.sortDir === 'asc' ? ' ▲' : ' ▼') : '';
+                  return `<th class="${p.isNum ? 'cp-num' : ''}" data-pv-sort="${esc(f)}" title="Sort by ${esc(
+                    f
+                  )} · ${p.distinct} distinct"><span class="cp-col-type">${p.isNum ? '#' : 'Aa'}</span>${esc(
+                    p.shortName
+                  )}${arrow}</th>`;
+                })
+                .join('')}
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map(
+                (row, idx) => `<tr>
+                  <td class="cp-row-idx">${idx + 1}</td>
+                  ${fields
+                    .map((f) => {
+                      const p = profMap[f] || {};
+                      const v = row[f];
+                      if (v === null || v === undefined || v === '') {
+                        return `<td class="${p.isNum ? 'cp-num' : ''}"><span class="cp-null-pill">null</span></td>`;
+                      }
+                      if (p.isNum) {
+                        const n = typeof v === 'number' ? v : Number(v);
+                        const txt = Number.isNaN(n) ? String(v) : Number(n.toFixed(2)).toLocaleString();
+                        const span = p.max !== null && p.max > 0 && !Number.isNaN(n) && n >= 0 ? Math.min(100, Math.round((n / p.max) * 100)) : 0;
+                        return `<td class="cp-num" title="${esc(String(v))}">${
+                          span > 0 ? `<span class="cp-num-bar" style="width:${Math.max(4, Math.round(span * 0.85))}%;"></span>` : ''
+                        }<span style="position:relative;">${esc(txt)}</span></td>`;
+                      }
+                      const s = String(v);
+                      return `<td title="${esc(s)}">${esc(s)}</td>`;
+                    })
+                    .join('')}
+                </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    return `
+      <div class="cp-preview-wrap">
+        <div class="cp-preview-bar">
+          <div class="cp-preview-grp">
+            <span class="cp-preview-badge">${esc(pv.model || 'model')}.${esc(pv.explore || 'explore')}</span>
+            ${pv.title ? `<span style="font-size:11.5px;font-weight:700;color:#0f172a;">${esc(pv.title)}</span>` : ''}
+            <span class="cp-preview-meta">${
+              pv.search ? `${rows.length} of ${allRows.length}` : `${allRows.length}`
+            } rows${pv.durationMs ? ` · ${pv.durationMs}ms` : ''}${filterCount ? ` · ${filterCount} filter${filterCount === 1 ? '' : 's'}` : ''}</span>
+            <select id="cp-pv-limit" class="cp-sel-input" style="width:auto;height:26px;font-size:11px;padding:0 6px;" title="Max rows to fetch from Looker">
+              ${[25, 50, 100, 250, 500]
+                .map((n) => `<option value="${n}" ${Number(pv.limit || 50) === n ? 'selected' : ''}>${n} rows</option>`)
+                .join('')}
+            </select>
+          </div>
+          <div class="cp-preview-grp">
+            <div class="cp-preview-seg">
+              <button class="cp-preview-seg-btn ${mode === 'table' ? 'active' : ''}" data-pv-mode="table">Table</button>
+              <button class="cp-preview-seg-btn ${mode === 'stats' ? 'active' : ''}" data-pv-mode="stats">Column Stats</button>
+              <button class="cp-preview-seg-btn ${mode === 'sql' ? 'active' : ''}" data-pv-mode="sql">SQL</button>
+            </div>
+            ${
+              mode !== 'sql'
+                ? `<input id="cp-pv-search" class="cp-sel-input" style="width:160px;height:26px;font-size:11.5px;" placeholder="Filter rows…" value="${esc(
+                    pv.search || ''
+                  )}" />`
+                : ''
+            }
+            <button id="cp-data-preview-refresh" class="cp-mini-btn" title="Re-run query from Looker">↻</button>
+            <button id="cp-pv-export-csv" class="cp-mini-btn" title="Download visible rows as CSV">⬇ CSV</button>
+            <button id="cp-pv-add-chart" class="cp-mini-btn cp-mini-indigo" title="Add a chart tile to the canvas from these previewed fields">+ Chart</button>
+            <button id="cp-pv-ask-gemini" class="cp-mini-btn" title="Ask Gemini to analyze or visualize this previewed data">✦ Ask Gemini</button>
+            <button id="cp-data-preview-close" class="cp-mini-btn" title="Close Data Preview panel">✕</button>
+          </div>
+        </div>
+        <div class="cp-preview-scroll">${bodyHtml}</div>
       </div>
     `;
   }
@@ -7084,6 +7521,17 @@ export class DataAppCopilot extends HTMLElement {
       });
       this.querySelector('#cp-fmt-front-btn')?.addEventListener('click', () => this.handleLayerTile(selT, 'front'));
       this.querySelector('#cp-fmt-back-btn')?.addEventListener('click', () => this.handleLayerTile(selT, 'back'));
+      this.querySelector('#cp-fmt-preview-btn')?.addEventListener('click', () => {
+        const q = (this.state.currentApp?.queries || []).find((x) => x.tileId === selT.id) || {
+          title: selT.title,
+          model: selT.model,
+          explore: selT.explore,
+          fields: selT.fields,
+          filters: selT.filters || {},
+          sorts: selT.sorts || [],
+        };
+        this.runDataPreview(false, q);
+      });
       this.querySelector('#cp-fmt-explore-btn')?.addEventListener('click', () => {
         const q = (this.state.currentApp?.queries || []).find((x) => x.tileId === selT.id) || {
           title: selT.title,
@@ -7639,11 +8087,58 @@ export class DataAppCopilot extends HTMLElement {
     this.querySelector('#cp-data-color')?.addEventListener('change', (e) => {
       this.state.dataBuilder.color = e.target.value;
     });
-    this.querySelector('#cp-data-preview-btn')?.addEventListener('click', () => this.runDataPreview(true));
+    this.querySelector('#cp-data-preview-btn')?.addEventListener('click', () => this.runDataPreview(false));
     this.querySelector('#cp-data-preview-refresh')?.addEventListener('click', () => this.runDataPreview(false));
-    this.querySelector('#cp-data-preview-close')?.addEventListener('click', () => {
-      this.state.dataBuilder.preview.open = false;
+    this.querySelector('#cp-data-preview-close')?.addEventListener('click', () => this.closeDataPreview());
+    this.querySelector('#cp-pv-limit')?.addEventListener('change', (e) => {
+      const lim = Number(e.target.value) || 50;
+      this.state.dataBuilder.preview.limit = lim;
+      const pv = this.state.dataBuilder.preview;
+      this.runDataPreview(false, pv.model && pv.explore ? { ...pv, limit: lim } : null);
+    });
+    this.querySelector('#cp-pv-search')?.addEventListener('input', (e) => {
+      const pos = e.target.selectionStart;
+      this.state.dataBuilder.preview.search = e.target.value;
       this.render();
+      const inp = this.querySelector('#cp-pv-search');
+      if (inp) {
+        inp.focus();
+        try { inp.setSelectionRange(pos, pos); } catch (_e) {}
+      }
+    });
+    this.querySelectorAll('.cp-preview-seg-btn[data-pv-mode]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const m = btn.dataset.pvMode;
+        this.state.dataBuilder.preview.viewMode = m;
+        this.render();
+        if (m === 'sql') this.loadDataPreviewSql();
+      })
+    );
+    this.querySelectorAll('th[data-pv-sort]').forEach((th) =>
+      th.addEventListener('click', () => {
+        const col = th.dataset.pvSort;
+        const pv = this.state.dataBuilder.preview;
+        if (pv.sortCol === col) {
+          pv.sortDir = pv.sortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          pv.sortCol = col;
+          pv.sortDir = 'desc';
+        }
+        this.render();
+      })
+    );
+    this.querySelector('#cp-pv-export-csv')?.addEventListener('click', () => this.exportDataPreviewCsv());
+    this.querySelector('#cp-pv-add-chart')?.addEventListener('click', () => this.handleCreateChartFromPreview());
+    this.querySelector('#cp-pv-ask-gemini')?.addEventListener('click', () => this.handleAskGeminiAboutPreview());
+    this.querySelector('#cp-pv-copy-sql')?.addEventListener('click', async () => {
+      const sql = this.state.dataBuilder?.preview?.sql || '';
+      if (!sql) return;
+      try {
+        await this.sdk.copyText(sql);
+        this.showToast('SQL copied to clipboard', 'success');
+      } catch (_e) {
+        this.showToast('Could not copy SQL', 'error');
+      }
     });
     this.querySelector('#cp-add-tile-go')?.addEventListener('click', () => this.handleAddDataTile('new'));
     this.querySelector('#cp-append-tile-go')?.addEventListener('click', () => this.handleAddDataTile('append'));
@@ -7750,7 +8245,7 @@ export class DataAppCopilot extends HTMLElement {
     this.querySelectorAll('.cp-qry-preview').forEach((btn) =>
       btn.addEventListener('click', () => {
         const q = (this.state.currentApp?.queries || []).find((x) => x.queryKey === btn.dataset.qryKey);
-        if (q) this.toggleQueryPreview(q);
+        if (q) this.runDataPreview(false, q);
       })
     );
 

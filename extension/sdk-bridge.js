@@ -694,13 +694,15 @@ export class CopilotSdkBridge {
     return this.request('/api/copilot/add-tile', { method: 'POST', body: payload });
   }
 
-  async previewData({ model, explore, fields, limit = 8 }) {
+  async previewData({ model, explore, fields, filters = {}, sorts = [], limit = 50 }) {
     const body = {
       model,
       view: explore,
       fields,
       limit: String(limit),
     };
+    if (filters && Object.keys(filters).length) body.filters = filters;
+    if (Array.isArray(sorts) && sorts.length) body.sorts = sorts;
     if (this.mode === 'looker-extension' && this.core40SDK) {
       return await this.core40SDK.ok(
         this.core40SDK.run_inline_query({ result_format: 'json', body })

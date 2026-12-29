@@ -123,6 +123,12 @@ export class DataAppCopilot extends HTMLElement {
         top: false,
         bottom: false,
       },
+      dockSizes: {
+        left: 360,
+        right: 380,
+        top: 265,
+        bottom: 265,
+      },
       undockedTabs: {}, // { [tabId]: { x, y, w, h, z } }
       undockTopZ: 520,
       formatSubTab: 'setup', // 'setup' (Chart Type / X-Y Data) | 'style' (Colors / Legend / Axes / Shape)
@@ -3589,11 +3595,17 @@ export class DataAppCopilot extends HTMLElement {
         }
         .cp-qb-pill.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
         .cp-qb-pill.active-overlap { background: #0284c7; color: #ffffff; }
-        .cp-dock { background: #ffffff; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
-        .cp-dock-left { flex: 0 0 360px; max-width: 42vw; border-right: 1px solid #e2e8f0; }
-        .cp-dock-right { flex: 0 0 380px; max-width: 42vw; border-left: 1px solid #e2e8f0; }
-        .cp-dock-top { flex: 0 0 265px; max-height: 40vh; border-bottom: 1px solid #e2e8f0; }
-        .cp-dock-bottom { flex: 0 0 265px; max-height: 40vh; border-top: 1px solid #e2e8f0; }
+        .cp-dock { position: relative; background: #ffffff; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+        .cp-dock-left { flex: 0 0 360px; max-width: 65vw; border-right: 1px solid #e2e8f0; }
+        .cp-dock-right { flex: 0 0 380px; max-width: 65vw; border-left: 1px solid #e2e8f0; }
+        .cp-dock-top { flex: 0 0 265px; max-height: 65vh; border-bottom: 1px solid #e2e8f0; }
+        .cp-dock-bottom { flex: 0 0 265px; max-height: 65vh; border-top: 1px solid #e2e8f0; }
+        .cp-dock-resizer { position: absolute; z-index: 30; background: transparent; transition: background 120ms ease; }
+        .cp-dock-resizer:hover, .cp-dock-resizer.dragging { background: rgba(26, 115, 232, 0.35); }
+        .cp-dock-resizer-left { top: 0; bottom: 0; right: 0; width: 6px; cursor: col-resize; }
+        .cp-dock-resizer-right { top: 0; bottom: 0; left: 0; width: 6px; cursor: col-resize; }
+        .cp-dock-resizer-top { left: 0; right: 0; bottom: 0; height: 6px; cursor: row-resize; }
+        .cp-dock-resizer-bottom { left: 0; right: 0; top: 0; height: 6px; cursor: row-resize; }
         .cp-dock-left.collapsed, .cp-dock-right.collapsed {
           flex: 0 0 38px !important; width: 38px; align-items: center; padding: 8px 4px; gap: 6px; background: #f8fafc;
         }
@@ -4259,6 +4271,16 @@ export class DataAppCopilot extends HTMLElement {
             ? `<button id="cp-looker-signin-top" class="cp-btn" title="Sign in with your Looker account (OAuth 2.0 PKCE) to run queries & publish as yourself">Sign in with Looker</button>`
             : '';
 
+      const agentEdgeTop = this._panelDockOf('agent');
+      const agentOpenTop = agentEdgeTop === 'float' || !Boolean(this.state.edgeCollapsed?.[agentEdgeTop]);
+      const panelToggleSvg = `
+        <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="3" width="14" height="12" rx="2.2" />
+          <line x1="11.5" y1="3" x2="11.5" y2="15" />
+          ${agentOpenTop ? '<rect x="11.5" y="3.5" width="4" height="11" rx="1" fill="currentColor" fill-opacity="0.22" stroke="none" />' : ''}
+        </svg>
+      `;
+
       topbar.innerHTML = `
         <div class="cp-group">
           <div class="cp-brand">
@@ -4314,6 +4336,9 @@ export class DataAppCopilot extends HTMLElement {
                   <button id="cp-repub-btn" class="cp-btn cp-btn-emerald" ${!app ? 'disabled' : ''}>
                     ${dashId ? `↑ Publish #${esc(dashId)}` : '↑ Publish'}
                   </button>
+                  <button id="cp-toggle-agent-panel" class="cp-btn ${agentOpenTop ? 'cp-btn-active' : ''}" style="width:32px;padding:0;justify-content:center;" title="${
+                    agentOpenTop ? 'Hide side panel' : 'Open side panel'
+                  }" aria-label="Toggle side panel">${panelToggleSvg}</button>
                 `
           }
         </div>
@@ -4435,11 +4460,9 @@ export class DataAppCopilot extends HTMLElement {
         }
       }
 
-      // Render clean Canvas Quick-Tools Ribbon (Edit/Interact, Grid Snap/Overlap, Panel Toggle)
+      // Render clean Canvas Quick-Tools Ribbon (Edit/Interact, Grid Snap/Overlap)
       const quickbar = this.querySelector('#cp-quickbar-slot');
       if (quickbar) {
-        const agentEdge = this._panelDockOf('agent');
-        const agentCollapsed = agentEdge !== 'float' && Boolean(this.state.edgeCollapsed?.[agentEdge]);
         quickbar.innerHTML = `
           <div class="cp-qb-left">
             <div class="cp-qb-seg" title="Switch between visual canvas editing and live chart interaction">
@@ -4461,9 +4484,6 @@ export class DataAppCopilot extends HTMLElement {
           </div>
           <div class="cp-qb-right">
             ${dashId ? `<span class="cp-pill">Looker #${esc(dashId)}</span>` : ''}
-            <button id="cp-toggle-agent-panel" class="cp-qb-btn ${!agentCollapsed ? 'active' : ''}" title="${
-              agentCollapsed ? 'Open Agent side panel' : 'Hide side panel for full-width canvas'
-            }">◧ ${agentCollapsed ? 'Open Agent Panel' : 'Hide Panel'}</button>
           </div>
         `;
       }
@@ -4531,6 +4551,7 @@ export class DataAppCopilot extends HTMLElement {
         }
 
         if (isCollapsed) {
+          dockEl.style.flexBasis = '';
           dockEl.dataset.activeTab = '';
           const expandSym = edge === 'left' ? '›' : edge === 'right' ? '‹' : edge === 'top' ? '▾' : '▴';
           dockEl.innerHTML = `
@@ -4545,9 +4566,13 @@ export class DataAppCopilot extends HTMLElement {
           continue;
         }
 
+        const sz = this.state.dockSizes?.[edge];
+        if (sz) dockEl.style.flexBasis = `${sz}px`;
+
         const activeMeta = this._tabMeta(actTab);
         dockEl.dataset.activeTab = actTab;
         dockEl.innerHTML = `
+          <div class="cp-dock-resizer cp-dock-resizer-${edge}" data-resize-edge="${edge}" title="Drag to resize panel"></div>
           ${
             edgeTabs.length > 1
               ? `<div class="cp-tabs">
@@ -6954,6 +6979,38 @@ export class DataAppCopilot extends HTMLElement {
     this.querySelectorAll('[data-dock-drag]').forEach((bar) => {
       const tid = bar.dataset.dockDrag;
       bar.addEventListener('mousedown', (e) => this._startPanelDrag(tid, e, { fromDocked: true }));
+    });
+    this.querySelectorAll('[data-resize-edge]').forEach((handle) => {
+      const edge = handle.dataset.resizeEdge;
+      handle.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const dockEl = this.querySelector(`#cp-dock-${edge}`);
+        if (!dockEl) return;
+        const iframe = this.querySelector('#cp-live-frame');
+        if (iframe) iframe.style.pointerEvents = 'none';
+        handle.classList.add('dragging');
+        const isVert = edge === 'left' || edge === 'right';
+        const startPos = isVert ? e.clientX : e.clientY;
+        const startSize = Math.round(isVert ? dockEl.getBoundingClientRect().width : dockEl.getBoundingClientRect().height);
+        const minSize = isVert ? 240 : 140;
+        const maxSize = isVert ? Math.round((window.innerWidth || 1440) * 0.65) : Math.round((window.innerHeight || 900) * 0.65);
+        const onMove = (mv) => {
+          const delta = (isVert ? mv.clientX : mv.clientY) - startPos;
+          const signed = edge === 'left' || edge === 'top' ? delta : -delta;
+          const next = Math.max(minSize, Math.min(maxSize, startSize + signed));
+          this.state.dockSizes[edge] = next;
+          dockEl.style.flexBasis = `${next}px`;
+        };
+        const onUp = () => {
+          if (iframe) iframe.style.pointerEvents = '';
+          handle.classList.remove('dragging');
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
     });
     this.querySelectorAll('.cp-float-win').forEach((winEl) => {
       const tid = winEl.dataset.floatTab;

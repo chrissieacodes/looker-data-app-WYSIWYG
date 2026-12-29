@@ -4646,12 +4646,13 @@ export class DataAppCopilot extends HTMLElement {
                <span style="color:#64748b;font-weight:500;">· Sign out</span>
              </button>`
           : this.state.authMode === 'api3_local'
-            ? `<button id="cp-looker-signin-top" class="cp-btn" title="Sign in with your Looker account (OAuth 2.0 PKCE) to run queries & publish as yourself">Sign in with Looker</button>`
+            ? `<button id="cp-looker-signin-top" class="cp-btn" title="Sign in to run queries & publish as yourself">Sign in</button>`
             : '';
 
       const agentEdgeTop = this._panelDockOf('agent');
       const agentOpenTop = agentEdgeTop === 'float' || !Boolean(this.state.edgeCollapsed?.[agentEdgeTop]);
       const panelToggleSvg = this._panelToggleSvg(agentEdgeTop === 'float' ? 'right' : agentEdgeTop, agentOpenTop);
+      const hideWorkspaceChrome = this.state.booting || this.state.iapAuthRequired || this.state.lookerAuthRequired;
 
       topbar.innerHTML = `
         <div class="cp-group">
@@ -4662,7 +4663,7 @@ export class DataAppCopilot extends HTMLElement {
             <span>Data App Copilot</span>
           </div>
           ${
-            this.state.iapAuthRequired || this.state.lookerAuthRequired
+            hideWorkspaceChrome
               ? ''
               : `
                 <div class="cp-mode-switch" role="tablist" aria-label="Workspace mode">
@@ -4691,19 +4692,19 @@ export class DataAppCopilot extends HTMLElement {
 
         <div class="cp-group">
           ${
-            this.state.iapAuthRequired || this.state.lookerAuthRequired
+            hideWorkspaceChrome
               ? ''
               : isAgentView
                 ? `
                   ${oauthBadge}
                   <button id="cp-top-skills-btn" class="cp-btn" title="View or paste Markdown skills">⚙ Skills (${activeSkillCount})</button>
-                  <button id="cp-github-btn" class="cp-btn" title="Audit, screenshot tabs & export to GitHub" ${!app ? 'disabled' : ''}>⇪ GitHub</button>
+                  <button id="cp-github-btn" class="cp-btn" title="Audit & export to GitHub" ${!app ? 'disabled' : ''}>⇪ GitHub</button>
                   <button id="cp-open-canvas-top" class="cp-btn cp-btn-gemini" style="height:32px;border-radius:8px;" ${!app ? 'disabled' : ''}>Open Canvas →</button>
                 `
                 : `
                   <button id="cp-undo-btn" class="cp-btn" ${app?.undoCount ? '' : 'disabled'} title="Undo (Cmd/Ctrl+Z)">↶</button>
                   <button id="cp-redo-btn" class="cp-btn" ${app?.redoCount ? '' : 'disabled'} title="Redo (Cmd/Ctrl+Shift+Z)">↷</button>
-                  <button id="cp-github-btn" class="cp-btn" title="Audit, screenshot tabs & export to GitHub" ${!app ? 'disabled' : ''}>⇪ GitHub</button>
+                  <button id="cp-github-btn" class="cp-btn" title="Audit & export to GitHub" ${!app ? 'disabled' : ''}>⇪ GitHub</button>
                   ${oauthBadge}
                   <button id="cp-repub-btn" class="cp-btn cp-btn-emerald" ${!app ? 'disabled' : ''}>
                     ${dashId ? `↑ Publish #${esc(dashId)}` : '↑ Publish'}
@@ -4719,19 +4720,33 @@ export class DataAppCopilot extends HTMLElement {
 
     const agentStage = this.querySelector('#cp-agent-stage');
     const canvasStage = this.querySelector('#cp-canvas-stage');
+    if (this.state.booting) {
+      if (agentStage) {
+        agentStage.style.display = 'flex';
+        agentStage.innerHTML = `
+          <div style="margin:auto;display:flex;flex-direction:column;align-items:center;gap:12px;color:#64748b;font-size:13px;">
+            <div class="cp-hero-mark">${GEMINI_SPARKLE_SVG}</div>
+            <span>Loading…</span>
+          </div>
+        `;
+      }
+      if (canvasStage) canvasStage.style.display = 'none';
+      return;
+    }
+
     if (this.state.iapAuthRequired) {
       const isOAuth2Mode = this.sdk.iapAuthMode === 'oauth2';
       if (agentStage) {
         agentStage.style.display = 'flex';
         agentStage.innerHTML = `
-          <div style="margin:auto;max-width:380px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:34px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
+          <div style="margin:auto;max-width:360px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:34px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
             <div class="cp-hero-mark">${GEMINI_SPARKLE_SVG}</div>
-            <h2 style="margin:0;font-size:20px;color:#0f172a;">Sign in with Google</h2>
+            <h2 style="margin:0;font-size:20px;color:#0f172a;">Sign in</h2>
             <p style="margin:0;font-size:13.5px;line-height:1.5;color:#64748b;">
               Sign in to connect Data App Copilot.
             </p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
-              <button id="cp-iap-signin-btn" class="cp-btn cp-btn-primary" style="height:40px;padding:0 24px;font-size:13.5px;">Sign in with Google</button>
+              <button id="cp-iap-signin-btn" class="cp-btn cp-btn-primary" style="height:40px;padding:0 28px;font-size:13.5px;">Sign in</button>
               ${!isOAuth2Mode ? `<button id="cp-iap-retry-btn" class="cp-btn" style="height:40px;padding:0 14px;">↻ Retry</button>` : ''}
             </div>
             <button id="cp-iap-standalone-btn" class="cp-hero-link" style="font-size:12px;margin-top:2px;">Open standalone ↗</button>
@@ -4748,14 +4763,14 @@ export class DataAppCopilot extends HTMLElement {
       if (agentStage) {
         agentStage.style.display = 'flex';
         agentStage.innerHTML = `
-          <div style="margin:auto;max-width:380px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:34px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
+          <div style="margin:auto;max-width:360px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:34px 30px;text-align:center;box-shadow:0 12px 36px rgba(15,23,42,0.08);display:flex;flex-direction:column;gap:14px;align-items:center;">
             <div class="cp-hero-mark">${GEMINI_SPARKLE_SVG}</div>
-            <h2 style="margin:0;font-size:21px;color:#0f172a;">Sign in with Looker</h2>
+            <h2 style="margin:0;font-size:20px;color:#0f172a;">Sign in</h2>
             <p style="margin:0;font-size:13.5px;line-height:1.5;color:#64748b;">
               Sign in to start building Data Apps.
             </p>
             <div style="display:flex;gap:10px;justify-content:center;margin-top:4px;">
-              <button id="cp-looker-oauth-btn" class="cp-btn cp-btn-primary" style="height:40px;padding:0 24px;font-size:13.5px;">Sign in with Looker</button>
+              <button id="cp-looker-oauth-btn" class="cp-btn cp-btn-primary" style="height:40px;padding:0 28px;font-size:13.5px;">Sign in</button>
             </div>
             ${!isExt ? `<button id="cp-looker-oauth-sametab" class="cp-hero-link" style="font-size:12px;">Sign in in this tab →</button>` : ''}
           </div>

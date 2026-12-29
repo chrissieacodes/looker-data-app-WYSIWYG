@@ -70,6 +70,14 @@ export class DataAppCopilot extends HTMLElement {
       }
     };
     this.sdk.onLookerAuthRequired = () => {
+      if (this.sdk.mode === 'looker-extension') {
+        // Inside Looker Extension, never lock the user out of the workspace behind a second
+        // Sign-In screen — core40SDK handles browsing/queries/agent, and Publish/Import prompts
+        // Looker OAuth on demand.
+        this.state.authMode = 'unauthenticated';
+        this.render();
+        return;
+      }
       if (!this.state.lookerAuthRequired) {
         this.state.lookerAuthRequired = true;
         this.state.lookerOAuthUser = null;
@@ -144,6 +152,7 @@ export class DataAppCopilot extends HTMLElement {
         },
       ],
       chatBusy: false,
+      chatProgress: null,
       converting: false,
       permissions: { canSaveTemplate: true, permissionName: 'save_template', source: 'default' },
       templates: [],
@@ -308,7 +317,7 @@ export class DataAppCopilot extends HTMLElement {
       this.state.iapAuthRequired = false;
       this.state.mode = initRes.mode;
       this.state.status = initRes.status;
-      this.state.lookerAuthRequired = Boolean(initRes.status?.lookerAuthRequired);
+      this.state.lookerAuthRequired = Boolean(this.sdk.lookerAuthRequired);
       this.state.lookerOAuthUser = initRes.status?.lookerUser || initRes.user || null;
       this.state.authMode = initRes.status?.authMode || 'unauthenticated';
       if (initRes.status?.defaultModel) {
@@ -664,16 +673,40 @@ export class DataAppCopilot extends HTMLElement {
       db.selectedMeasures = [];
       db.selectedExplore = exploreFilter || '';
     }
-    if (db.modelSchemas[model]) {
+    const existing = db.modelSchemas[model];
+    if (existing && Array.isArray(existing.explores) && existing.explores.length > 0) {
+      // If the user explicitly asked for an explore beyond the first 16, fetch & merge it on demand
+      if (exploreFilter && !existing.explores.some((e) => this._expName(e) === exploreFilter)) {
+        db.loadingFields = true;
+        this.render();
+        try {
+          const single = await this.sdk.getExploreFields(model, exploreFilter);
+          if (single) {
+            existing.explores = [single, ...existing.explores];
+          }
+        } catch (err) {
+          this.showToast(`Explore load failed: ${err.message}`, 'error');
+        } finally {
+          db.loadingFields = false;
+          this.render();
+        }
+        return;
+      }
       this.render();
       return;
     }
     db.loadingFields = true;
     this.render();
     try {
-      const schema = await this.sdk.getModelFields(model);
-      db.modelSchemas[model] = schema;
+      const schema = await this.sdk.getModelFields(model, false, exploreFilter);
+      if (schema && Array.isArray(schema.explores) && schema.explores.length > 0) {
+        db.modelSchemas[model] = schema;
+      } else {
+        delete db.modelSchemas[model];
+        this.showToast(`No accessible explores or fields returned for model '${model}'.`, 'error');
+      }
     } catch (err) {
+      delete db.modelSchemas[model];
       this.showToast(`Model load failed: ${err.message}`, 'error');
     } finally {
       db.loadingFields = false;
@@ -1694,12 +1727,45 @@ export class DataAppCopilot extends HTMLElement {
     }
   }
 
+  async ensureLookerOAuthForAction(actionLabel = 'continue') {
+    if (this.sdk.mode !== 'looker-extension') return true;
+    if (this.sdk.hasServerLookerSession()) return true;
+    const res = await this.sdk.startLookerOAuthLogin({
+      sameTab: false,
+      onOpened: () => {
+        this.showToast(`Approve Looker access in the new tab to ${actionLabel} (one-time setup).`, 'info');
+      },
+    });
+    if (res?.completed) {
+      this.state.authMode = 'oauth';
+      this.state.lookerOAuthUser = res.user || this.state.lookerOAuthUser;
+      if (this.sdk.status) {
+        this.sdk.status.authMode = 'oauth';
+        this.sdk.status.lookerUser = res.user || this.sdk.status.lookerUser;
+      }
+      this.render();
+      return true;
+    }
+    return false;
+  }
+
   async handleImportDashboard(dashboardId) {
     const cleanId = String(dashboardId || '').trim();
     if (!cleanId) return;
     try {
+      await this.ensureLookerOAuthForAction('import this Data App');
       this.showToast(`Importing Looker Data App #${cleanId}...`);
-      const res = await this.sdk.importDashboard(cleanId);
+      let res;
+      try {
+        res = await this.sdk.importDashboard(cleanId);
+      } catch (firstErr) {
+        if (firstErr?.isLookerAuthRequired && this.sdk.mode === 'looker-extension') {
+          await this.ensureLookerOAuthForAction('import this Data App');
+          res = await this.sdk.importDashboard(cleanId);
+        } else {
+          throw firstErr;
+        }
+      }
       const appsRes = await this.sdk.listApps();
       this.state.apps = appsRes.apps || [];
       this.state.currentSlug = res.app.slug;
@@ -2300,7 +2366,8 @@ export class DataAppCopilot extends HTMLElement {
     rs.userMismatchMsg = '';
     this.render();
     try {
-      const res = await this.sdk.republish({
+      await this.ensureLookerOAuthForAction('publish to Looker');
+      const publishPayload = {
         slug: this.state.currentSlug,
         title: rs.title,
         publishMode: rs.publishMode,
@@ -2308,7 +2375,18 @@ export class DataAppCopilot extends HTMLElement {
         folderId: rs.publishMode === 'new' ? rs.folderId : '',
         humanConfirmed: true,
         confirmReplace,
-      });
+      };
+      let res;
+      try {
+        res = await this.sdk.republish(publishPayload);
+      } catch (firstErr) {
+        if (firstErr?.isLookerAuthRequired && this.sdk.mode === 'looker-extension') {
+          await this.ensureLookerOAuthForAction('publish to Looker');
+          res = await this.sdk.republish(publishPayload);
+        } else {
+          throw firstErr;
+        }
+      }
       if (res.app) this.state.currentApp = res.app;
       if (res.errorEnvelope?.error_type === 'user_mismatch') {
         rs.userMismatchMsg =
@@ -2616,29 +2694,39 @@ export class DataAppCopilot extends HTMLElement {
       })),
     });
     this.state.chatBusy = true;
+    this.state.chatProgress = { statusText: 'Thinking & planning with Gemini…', toolEvents: [] };
     this.render();
     this.scrollChatToBottom();
 
     try {
-      const res = await this.sdk.agentChat({
-        slug: this.state.currentSlug,
-        message: text,
-        model: this.state.selectedModel,
-        history,
-        attachments: attachments.map((a) => ({
-          name: a.name,
-          mimeType: a.mimeType,
-          kind: a.kind,
-          dataBase64: a.dataBase64,
-        })),
-        canvasState: {
-          workspaceView: this.state.workspaceView,
-          sourceDashboardId: this.state.currentApp?.sourceDashboardId || '',
-          layoutMode: this.state.currentApp?.layoutMode || 'fidelity',
-          selectedTile: this.state.selectedTile,
-          tiles: this.state.domTiles,
+      const res = await this.sdk.agentChat(
+        {
+          slug: this.state.currentSlug,
+          message: text,
+          model: this.state.selectedModel,
+          history,
+          attachments: attachments.map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            kind: a.kind,
+            dataBase64: a.dataBase64,
+          })),
+          canvasState: {
+            workspaceView: this.state.workspaceView,
+            sourceDashboardId: this.state.currentApp?.sourceDashboardId || '',
+            layoutMode: this.state.currentApp?.layoutMode || 'fidelity',
+            selectedTile: this.state.selectedTile,
+            tiles: this.state.domTiles,
+          },
         },
-      });
+        {
+          onProgress: (prog) => {
+            this.state.chatProgress = prog;
+            this.render();
+            this.scrollChatToBottom();
+          },
+        }
+      );
       if (Array.isArray(res.apps)) this.state.apps = res.apps;
       if (res.switchedSlug) {
         this.state.currentSlug = res.switchedSlug;
@@ -2691,6 +2779,7 @@ export class DataAppCopilot extends HTMLElement {
       this.scrollChatToBottom();
     } finally {
       this.state.chatBusy = false;
+      this.state.chatProgress = null;
       this.render();
       this.scrollChatToBottom();
     }
@@ -5274,12 +5363,31 @@ export class DataAppCopilot extends HTMLElement {
                   .join('')}
                 ${
                   this.state.chatBusy
-                    ? `<div class="cp-gem-asst-row">
+                    ? (() => {
+                        const prog = this.state.chatProgress || {};
+                        const liveEvents = Array.isArray(prog.toolEvents) ? prog.toolEvents : [];
+                        const statusTxt = prog.statusText || 'Exploring your Looker data & applying Data Apps rules…';
+                        return `<div class="cp-gem-asst-row">
                          <div class="cp-gem-avatar spinning">${GEMINI_SPARKLE_SVG}</div>
                          <div class="cp-gem-body">
-                           <div class="cp-gem-prose" style="color:#64748b;">Exploring your Looker data &amp; applying Data Apps rules…</div>
+                           ${
+                             liveEvents.length
+                               ? `<div class="cp-gem-activity">
+                                    ${liveEvents
+                                      .map(
+                                        (ev) =>
+                                          `<span class="cp-gem-step ${ev.ok ? 'ok' : 'err'}">${ev.ok ? '✓' : '✕'} ${esc(
+                                            ev.label || ev.tool
+                                          )}</span>`
+                                      )
+                                      .join('')}
+                                  </div>`
+                               : ''
+                           }
+                           <div class="cp-gem-prose" style="color:#64748b;">${esc(statusTxt)}</div>
                          </div>
-                       </div>`
+                       </div>`;
+                      })()
                     : ''
                 }
               </div>
@@ -5448,7 +5556,30 @@ export class DataAppCopilot extends HTMLElement {
           </div>`
           )
           .join('')}
-        ${this.state.chatBusy ? `<div class="cp-msg cp-msg-assistant">Thinking & running tools on Vertex AI…</div>` : ''}
+        ${
+          this.state.chatBusy
+            ? (() => {
+                const prog = this.state.chatProgress || {};
+                const liveEvents = Array.isArray(prog.toolEvents) ? prog.toolEvents : [];
+                const statusTxt = prog.statusText || 'Thinking & running tools on Vertex AI…';
+                return `<div class="cp-msg cp-msg-assistant">
+                  ${
+                    liveEvents.length
+                      ? `<div class="cp-tools">${liveEvents
+                          .map(
+                            (ev) =>
+                              `<span class="cp-tool-pill ${ev.ok ? '' : 'err'}">${ev.ok ? '✓' : '✕'} ${esc(
+                                ev.label || ev.tool
+                              )}</span>`
+                          )
+                          .join('')}</div>`
+                      : ''
+                  }
+                  <div style="color:#64748b;">${esc(statusTxt)}</div>
+                </div>`;
+              })()
+            : ''
+        }
       </div>
       <div class="cp-composer">
         <div id="cp-context-chip"></div>

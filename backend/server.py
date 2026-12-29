@@ -278,7 +278,13 @@ def fetch_looker_custom_viz(custom_viz_dir: Path | None = None, force: bool = Fa
                         }
                     )
         except looker_oauth.LookerOAuthRequiredError:
-            raise
+            # In Looker Extension mode (before optional Looker OAuth for publish/import),
+            # never trigger a login wall from the optional Custom Viz list — serve built-in
+            # Looker Marketplace manifests + user-saved custom viz cleanly.
+            discovered = [
+                {**meta, "project": pid, "source": "looker-marketplace"}
+                for pid, meta in app_ops.LOOKER_MARKETPLACE_VIZ_MANIFESTS.items()
+            ]
         except Exception:
             pass
         discovered.sort(key=lambda x: x["label"].lower())
@@ -507,10 +513,14 @@ def looker_api(path: str, method: str = "GET", payload: Any = None, raw_text: bo
     raise RuntimeError("Looker authentication failed.")
 
 
-def run_verify_active(app_path: Path) -> dict[str, Any]:
+def run_verify_active(app_path: Path, *, skip_looker: bool = False, allow_static_fallback: bool = False) -> dict[str, Any]:
     """Run OAuth-native verification whenever an OAuth session is active or API3 keys are absent."""
     ctx = looker_oauth.get_request_context()
+    if skip_looker:
+        return looker_oauth.verify_app_oauth(app_path, None, skip_looker=True)
     if ctx.get("access_token") or not has_api3_creds():
+        if allow_static_fallback and not ctx.get("access_token") and not has_api3_creds():
+            return looker_oauth.verify_app_oauth(app_path, None, skip_looker=True)
         return looker_oauth.verify_app_oauth(app_path, looker_api)
     return app_ops.run_verify_app(app_path)
 
@@ -532,6 +542,347 @@ def run_explore_active(
             probe_fields=probe_fields,
         )
     return app_ops.run_explore_model(model=model, explore=explore, probe_fields=probe_fields, search=search)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Instance-Safe Async Long-Poll Agent Job Manager + Client Tool Bridge
+# ---------------------------------------------------------------------------
+
+_agent_jobs_lock = threading.Lock()
+_agent_jobs: dict[str, dict[str, Any]] = {}
+
+
+def _jobs_store_dir() -> Path | None:
+    data_dir = os.environ.get("COPILOT_DATA_DIR", "").strip()
+    if not data_dir:
+        return None
+    d = Path(data_dir) / ".jobs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _job_file(job_id: str) -> Path | None:
+    d = _jobs_store_dir()
+    if not d:
+        return None
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", str(job_id or ""))[:80]
+    return (d / f"{safe}.json") if safe else None
+
+
+def _tool_result_file(job_id: str, call_id: str) -> Path | None:
+    d = _jobs_store_dir()
+    if not d:
+        return None
+    sj = re.sub(r"[^a-zA-Z0-9_-]", "", str(job_id or ""))[:80]
+    sc = re.sub(r"[^a-zA-Z0-9_-]", "", str(call_id or ""))[:48]
+    return (d / f"{sj}_tr_{sc}.json") if (sj and sc) else None
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]):
+    try:
+        tmp = path.with_suffix(f".{secrets.token_hex(4)}.tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except Exception:
+        pass
+
+
+def _persist_job_state(state: dict[str, Any]):
+    p = _job_file(state.get("jobId") or "")
+    if p:
+        _atomic_write_json(p, state)
+
+
+def _load_job_state_from_disk(job_id: str) -> dict[str, Any] | None:
+    p = _job_file(job_id)
+    if p and p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return None
+
+
+def _cleanup_expired_jobs():
+    now = time.time()
+    with _agent_jobs_lock:
+        stale = [
+            jid
+            for jid, entry in _agent_jobs.items()
+            if entry["state"].get("status") in ("done", "error")
+            and (now - float(entry["state"].get("updatedAt") or 0)) > 1800
+        ]
+        for jid in stale:
+            _agent_jobs.pop(jid, None)
+    d = _jobs_store_dir()
+    if d:
+        try:
+            for f in d.glob("*.json"):
+                try:
+                    if (now - f.stat().st_mtime) > 3600:
+                        f.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+def _create_agent_job(owner_key: str) -> tuple[str, dict[str, Any]]:
+    _cleanup_expired_jobs()
+    job_id = secrets.token_urlsafe(18)
+    now = time.time()
+    state: dict[str, Any] = {
+        "jobId": job_id,
+        "ownerKey": owner_key,
+        "status": "running",
+        "phase": "queued",
+        "statusText": "Starting Gemini Data Agent…",
+        "activeTool": "",
+        "toolEvents": [],
+        "pendingTool": None,
+        "progressVersion": 1,
+        "result": None,
+        "error": None,
+        "lookerAuthRequired": False,
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    entry = {
+        "state": state,
+        "cond": threading.Condition(),
+        "tool_results": {},
+    }
+    with _agent_jobs_lock:
+        _agent_jobs[job_id] = entry
+    _persist_job_state(state)
+    return job_id, entry
+
+
+def _update_agent_job(entry: dict[str, Any], **updates):
+    cond = entry["cond"]
+    with cond:
+        state = entry["state"]
+        state.update(updates)
+        state["progressVersion"] = int(state.get("progressVersion") or 0) + 1
+        state["updatedAt"] = time.time()
+        snapshot = dict(state)
+        cond.notify_all()
+    _persist_job_state(snapshot)
+
+
+def _submit_agent_tool_result(job_id: str, call_id: str, owner_key: str, payload: dict[str, Any]) -> bool:
+    tr = {
+        "callId": call_id,
+        "ok": bool(payload.get("ok", True)),
+        "data": payload.get("data"),
+        "error": str(payload.get("error") or ""),
+        "submittedAt": time.time(),
+    }
+    with _agent_jobs_lock:
+        entry = _agent_jobs.get(job_id)
+    if entry is not None:
+        exp_owner = entry["state"].get("ownerKey") or ""
+        if exp_owner and owner_key and exp_owner != owner_key:
+            raise PermissionError("Agent job belongs to a different signed-in user.")
+        cond = entry["cond"]
+        with cond:
+            entry["tool_results"][call_id] = tr
+            if (entry["state"].get("pendingTool") or {}).get("callId") == call_id:
+                entry["state"]["pendingTool"] = None
+            cond.notify_all()
+    else:
+        disk_state = _load_job_state_from_disk(job_id)
+        if not disk_state:
+            return False
+        exp_owner = disk_state.get("ownerKey") or ""
+        if exp_owner and owner_key and exp_owner != owner_key:
+            raise PermissionError("Agent job belongs to a different signed-in user.")
+    tr_file = _tool_result_file(job_id, call_id)
+    if tr_file:
+        _atomic_write_json(tr_file, tr)
+    return True
+
+
+def _make_client_tool_looker_api(entry: dict[str, Any]):
+    """Build a Looker API function that delegates LookML discovery & inline query calls
+    to the caller's Looker Extension `core40SDK` over the long-poll channel.
+    Zero extra Looker OAuth required — runs strictly under the user's Looker session!
+    """
+    job_id = entry["state"]["jobId"]
+    local_cache: dict[str, Any] = {}
+
+    def _dispatch(op: str, params: dict[str, Any], timeout_s: float = 45.0) -> Any:
+        call_id = secrets.token_hex(8)
+        req_obj = {"callId": call_id, "op": op, **params}
+        _update_agent_job(
+            entry,
+            pendingTool=req_obj,
+            statusText=(
+                "Reading LookML models from Looker…"
+                if op in ("all_lookml_models", "lookml_model")
+                else "Inspecting LookML fields…"
+                if op == "lookml_model_explore"
+                else "Running Looker query…"
+            ),
+        )
+        deadline = time.time() + timeout_s
+        cond = entry["cond"]
+        tr_file = _tool_result_file(job_id, call_id)
+        result_obj = None
+        try:
+            while time.time() < deadline:
+                with cond:
+                    if call_id in entry["tool_results"]:
+                        result_obj = entry["tool_results"].pop(call_id)
+                        break
+                    cond.wait(timeout=0.35)
+                if tr_file and tr_file.is_file():
+                    try:
+                        result_obj = json.loads(tr_file.read_text(encoding="utf-8"))
+                        try:
+                            tr_file.unlink()
+                        except Exception:
+                            pass
+                        break
+                    except Exception:
+                        pass
+        finally:
+            with cond:
+                if (entry["state"].get("pendingTool") or {}).get("callId") == call_id:
+                    entry["state"]["pendingTool"] = None
+                    entry["state"]["progressVersion"] = int(entry["state"].get("progressVersion") or 0) + 1
+                    entry["state"]["updatedAt"] = time.time()
+                    snap = dict(entry["state"])
+                    cond.notify_all()
+                else:
+                    snap = None
+            if snap is not None:
+                _persist_job_state(snap)
+
+        if result_obj is None:
+            raise RuntimeError(f"Timed out waiting for Looker Extension to execute `{op}`.")
+        if not result_obj.get("ok"):
+            raise RuntimeError(result_obj.get("error") or f"Looker Extension `{op}` failed.")
+        return result_obj.get("data")
+
+    def _api_fn(path: str, method: str = "GET", payload: Any = None, raw_text: bool = False, timeout: int = 35):
+        parsed = urllib.parse.urlparse(path)
+        p = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        fields_param = (qs.get("fields") or [""])[0]
+
+        if method.upper() == "GET" and p == "/api/4.0/lookml_models":
+            ck = f"models::{fields_param}"
+            if ck not in local_cache:
+                local_cache[ck] = _dispatch("all_lookml_models", {"fields": fields_param or "name,label,explores"})
+            return local_cache[ck]
+
+        m_exp = re.match(r"^/api/4\.0/lookml_models/([^/]+)/explores/([^/]+)$", p)
+        if method.upper() == "GET" and m_exp:
+            model = urllib.parse.unquote(m_exp.group(1))
+            explore = urllib.parse.unquote(m_exp.group(2))
+            ck = f"exp::{model}::{explore}::{fields_param}"
+            if ck not in local_cache:
+                local_cache[ck] = _dispatch(
+                    "lookml_model_explore",
+                    {
+                        "model": model,
+                        "explore": explore,
+                        "fields": fields_param or looker_oauth.SLIM_EXPLORE_FIELDS,
+                    },
+                )
+            return local_cache[ck]
+
+        m_mod = re.match(r"^/api/4\.0/lookml_models/([^/]+)$", p)
+        if method.upper() == "GET" and m_mod:
+            model = urllib.parse.unquote(m_mod.group(1))
+            all_m = _api_fn("/api/4.0/lookml_models?fields=name,label,explores") or []
+            found = next((m for m in all_m if isinstance(m, dict) and m.get("name") == model), None)
+            if found:
+                return found
+            raise RuntimeError(f"LookML model '{model}' not found or not accessible.")
+
+        if method.upper() == "POST" and p == "/api/4.0/queries/run/json":
+            return _dispatch("run_inline_query", {"result_format": "json", "body": payload or {}})
+
+        raise looker_oauth.LookerOAuthRequiredError(
+            f"Operation {method} {p} requires connecting Looker OAuth."
+        )
+
+    return _api_fn
+
+
+def _poll_agent_job(
+    job_id: str,
+    owner_key: str,
+    *,
+    wait_s: float = 12.0,
+    since_ver: int = 0,
+    ack_tool: str = "",
+) -> dict[str, Any] | None:
+    wait_clamped = max(0.0, min(15.0, float(wait_s)))
+    deadline = time.time() + wait_clamped
+
+    def _should_return(st: dict[str, Any]) -> bool:
+        if st.get("status") in ("done", "error"):
+            return True
+        pt = st.get("pendingTool")
+        if pt and pt.get("callId") != ack_tool:
+            return True
+        if since_ver > 0 and int(st.get("progressVersion") or 0) > since_ver:
+            return True
+        return False
+
+    with _agent_jobs_lock:
+        entry = _agent_jobs.get(job_id)
+
+    if entry is not None:
+        exp_owner = entry["state"].get("ownerKey") or ""
+        if exp_owner and owner_key and exp_owner != owner_key:
+            raise PermissionError("Agent job belongs to a different signed-in user.")
+        cond = entry["cond"]
+        with cond:
+            while not _should_return(entry["state"]):
+                rem = deadline - time.time()
+                if rem <= 0:
+                    break
+                cond.wait(timeout=min(rem, 1.0))
+            st = dict(entry["state"])
+    else:
+        st = _load_job_state_from_disk(job_id)
+        if not st:
+            return None
+        exp_owner = st.get("ownerKey") or ""
+        if exp_owner and owner_key and exp_owner != owner_key:
+            raise PermissionError("Agent job belongs to a different signed-in user.")
+        while not _should_return(st) and time.time() < deadline:
+            time.sleep(min(0.4, max(0.05, deadline - time.time())))
+            fresh = _load_job_state_from_disk(job_id)
+            if fresh:
+                st = fresh
+
+    status = st.get("status") or "running"
+    out: dict[str, Any] = {
+        "ok": True,
+        "jobId": job_id,
+        "status": status,
+        "done": status in ("done", "error"),
+        "phase": st.get("phase") or status,
+        "statusText": st.get("statusText") or "",
+        "activeTool": st.get("activeTool") or "",
+        "toolEvents": st.get("toolEvents") or [],
+        "progressVersion": int(st.get("progressVersion") or 0),
+        "pendingTool": st.get("pendingTool"),
+    }
+    if status == "done":
+        out["result"] = st.get("result")
+    elif status == "error":
+        out["error"] = st.get("error") or "Agent execution failed."
+        if st.get("lookerAuthRequired"):
+            out["lookerAuthRequired"] = True
+    return out
 
 
 def resolve_app_path(slug: str, apps_dir: Path | None = None) -> Path:
@@ -645,7 +996,8 @@ def fetch_lookml_explore(model: str, explore: str, force: bool = False) -> dict[
             return hit["data"]
     qm = urllib.parse.quote(model, safe="")
     qe = urllib.parse.quote(explore, safe="")
-    raw = looker_api(f"/api/4.0/lookml_models/{qm}/explores/{qe}?fields=name,label,fields") or {}
+    qfields = urllib.parse.quote(looker_oauth.SLIM_EXPLORE_FIELDS, safe=",()")
+    raw = looker_api(f"/api/4.0/lookml_models/{qm}/explores/{qe}?fields={qfields}") or {}
     fobj = raw.get("fields") or {}
     dims, measures = [], []
     for d in fobj.get("dimensions") or []:
@@ -685,19 +1037,25 @@ def fetch_lookml_explore(model: str, explore: str, force: bool = False) -> dict[
     return out
 
 
-def fetch_lookml_model_fields(model: str, force: bool = False) -> dict[str, Any]:
-    """Fetch ALL explores and their fields for an entire LookML model in parallel
-    so users can browse and search across the whole model without being forced
-    to pick a single explore first. Propagates OAuth request context into worker threads.
+def fetch_lookml_model_fields(model: str, force: bool = False, priority_explore: str = "") -> dict[str, Any]:
+    """Fetch explores and their fields for a LookML model in parallel so users can browse
+    and search across the model without being forced to pick a single explore first.
+    Always prioritizes `priority_explore` if provided, limits concurrency, and surfaces
+    errors if every explore fetch fails instead of silently returning an empty list.
     """
     models = fetch_lookml_models(force=force)
     m_obj = next((m for m in models if m["name"] == model), None)
     if not m_obj:
         raise ValueError(f"LookML model '{model}' not found.")
-    exps_meta = m_obj.get("explores") or []
-    # Cap concurrency cleanly (models can have 1..25 explores; fetch up to 16)
+    exps_meta = list(m_obj.get("explores") or [])
+    if priority_explore:
+        prio = [e for e in exps_meta if e.get("name") == priority_explore]
+        rest = [e for e in exps_meta if e.get("name") != priority_explore]
+        exps_meta = prio + rest
+    # Cap concurrency cleanly (models can have 1..25+ explores; fetch up to 16 with priority first)
     target_exps = exps_meta[:16]
     results: list[dict[str, Any]] = []
+    first_error: Exception | None = None
     parent_ctx = looker_oauth.get_request_context()
 
     def _one(e_meta: dict[str, Any]) -> dict[str, Any]:
@@ -712,15 +1070,20 @@ def fetch_lookml_model_fields(model: str, force: bool = False) -> dict[str, Any]
         finally:
             looker_oauth.clear_request_context()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(target_exps)))) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(target_exps)))) as ex:
         futs = [ex.submit(_one, em) for em in target_exps]
         for fut in futs:
             try:
                 results.append(fut.result())
             except looker_oauth.LookerOAuthRequiredError:
                 raise
-            except Exception:
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
                 continue
+
+    if target_exps and not results and first_error is not None:
+        raise RuntimeError(f"Failed to load explores for model '{model}': {first_error}") from first_error
 
     return {
         "model": model,
@@ -1276,13 +1639,16 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
             return True
         return bool(os.environ.get("K_SERVICE"))
 
-    def _oauth_redirect_uri(self) -> str:
+    def _public_base_url(self) -> str:
         pub = os.environ.get("COPILOT_PUBLIC_URL", "").strip().rstrip("/")
         if pub:
-            return f"{pub}/auth/looker/callback"
+            return pub
         proto = "https" if self._is_https_request() else "http"
         host = self._resolved_public_host()
-        return f"{proto}://{host}/auth/looker/callback"
+        return f"{proto}://{host}"
+
+    def _oauth_redirect_uri(self) -> str:
+        return f"{self._public_base_url()}/auth/looker/callback"
 
     def _extract_oauth_sid(self) -> str:
         hdr_sid = (self.headers.get("X-Copilot-Looker-Session") or "").strip()
@@ -1418,7 +1784,18 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
             if path == "/auth/looker/login":
                 cfg = get_config()
                 redirect_uri = self._oauth_redirect_uri()
-                flow = looker_oauth.start_pkce_flow(cfg["base_url"], redirect_uri)
+                handoff_id = (qs.get("handoff") or [""])[0].strip()
+                extra = None
+                if handoff_id:
+                    if not looker_oauth.verify_ext_handoff(handoff_id, caller_iap_email=self._iap_user()):
+                        self._send_html(
+                            "<!doctype html><html><body style='font-family:Inter,sans-serif;padding:40px;text-align:center;'>"
+                            "<h2>Sign-In Link Expired</h2><p>Return to Looker and try again.</p></body></html>",
+                            status=400,
+                        )
+                        return
+                    extra = {"handoff_id": handoff_id}
+                flow = looker_oauth.start_pkce_flow(cfg["base_url"], redirect_uri, extra=extra)
                 self.send_response(302)
                 self._cors_headers()
                 self.send_header("Location", flow["authorizeUrl"])
@@ -1757,6 +2134,38 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"customViz": fetch_looker_custom_viz(custom_viz_dir=ws["custom_viz_dir"], force=force)})
                 return
 
+            if path == "/api/copilot/agent/chat-poll":
+                job_id = (qs.get("job") or [""])[0].strip()
+                if not job_id:
+                    self._send_json({"error": "job is required."}, status=400)
+                    return
+                try:
+                    wait_s = float((qs.get("wait") or ["12"])[0])
+                except ValueError:
+                    wait_s = 12.0
+                try:
+                    since_ver = int((qs.get("since") or ["0"])[0])
+                except ValueError:
+                    since_ver = 0
+                ack_tool = (qs.get("ackTool") or [""])[0].strip()
+                owner_key = self._iap_user() or ws["user_id"] or ""
+                try:
+                    res = _poll_agent_job(
+                        job_id,
+                        owner_key,
+                        wait_s=wait_s,
+                        since_ver=since_ver,
+                        ack_tool=ack_tool,
+                    )
+                except PermissionError as exc:
+                    self._send_json({"error": str(exc)}, status=403)
+                    return
+                if res is None:
+                    self._send_json({"error": "Agent job not found or expired.", "expired": True}, status=404)
+                    return
+                self._send_json(res)
+                return
+
             if path == "/api/copilot/models":
                 force = (qs.get("refresh") or ["0"])[0] == "1"
                 self._send_json({"models": fetch_lookml_models(force=force)})
@@ -1767,8 +2176,9 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 if not model:
                     self._send_json({"error": "model is required."}, status=400)
                     return
+                explore = (qs.get("explore") or [""])[0].strip()
                 force = (qs.get("refresh") or ["0"])[0] == "1"
-                self._send_json(fetch_lookml_model_fields(model, force=force))
+                self._send_json(fetch_lookml_model_fields(model, force=force, priority_explore=explore))
                 return
 
             if path == "/api/copilot/explore":
@@ -1864,8 +2274,19 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 cfg = get_config()
                 redirect_uri = self._oauth_redirect_uri()
                 hid = looker_oauth.create_ext_handoff(iap_email=self._iap_user())
+                # Prefer routing through `/auth/looker/login?handoff=<hid>` so Cloud Run Direct IAP
+                # establishes a browser cookie BEFORE Looker OAuth runs (preventing IAP redirects
+                # from intercepting `/auth/looker/callback` and dropping the one-time OAuth code).
+                login_url = f"{self._public_base_url()}/auth/looker/login?handoff={urllib.parse.quote(hid, safe='')}"
                 flow = looker_oauth.start_pkce_flow(cfg["base_url"], redirect_uri, extra={"handoff_id": hid})
-                self._send_json({"ok": True, "handoffId": hid, "authorizeUrl": flow["authorizeUrl"]})
+                self._send_json(
+                    {
+                        "ok": True,
+                        "handoffId": hid,
+                        "loginUrl": login_url,
+                        "authorizeUrl": flow["authorizeUrl"],
+                    }
+                )
                 return
 
             if path == "/auth/looker/adopt-token":
@@ -2143,7 +2564,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                     slug=cand,
                     apps_dir=target_apps,
                 )
-                verify = run_verify_active(app_path)
+                verify = run_verify_active(app_path, allow_static_fallback=True)
                 summary = build_app_summary(slug, app_path, history_prefix=ws["history_prefix"])
                 self._send_json(
                     {
@@ -2308,7 +2729,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                     new_src, _spans = det
                     push_undo_snapshot(slug, src, history_prefix=ws["history_prefix"])
                     app_path.write_text(new_src, encoding="utf-8")
-                    ver = run_verify_active(app_path)
+                    ver = run_verify_active(app_path, allow_static_fallback=True)
                     self._send_json(
                         {
                             "ok": True,
@@ -2337,7 +2758,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                     templates_dir=ws["templates_dir"],
                     skills_dir=ws["skills_dir"],
                     model_explorer=run_explore_active,
-                    app_verifier=run_verify_active,
+                    app_verifier=lambda p: run_verify_active(p, allow_static_fallback=True),
                     on_before_write=lambda: push_undo_snapshot(slug, src, history_prefix=ws["history_prefix"]),
                 )
                 self._send_json(
@@ -2509,7 +2930,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                     templates_dir=ws["templates_dir"],
                     skills_dir=ws["skills_dir"],
                     model_explorer=run_explore_active,
-                    app_verifier=run_verify_active,
+                    app_verifier=lambda p: run_verify_active(p, allow_static_fallback=True),
                 )
                 self._send_json(
                     {
@@ -2634,7 +3055,177 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "viz": rec, "customViz": fetch_looker_custom_viz(custom_viz_dir=ws["custom_viz_dir"])})
                 return
 
-            # 8. Vertex AI Gemini Data Agent Chat (supports Blank-Slate first launch + Multimodal!)
+            # 8a. Async Long-Poll Vertex AI Agent Start (prevents Looker Chatty 30s & proxy timeouts,
+            #     streams live tool progress, and supports Extension `core40SDK` client-tool execution!)
+            if path == "/api/copilot/agent/chat-start":
+                slug = str(body.get("slug") or "").strip()
+                message = str(body.get("message") or "").strip()
+                attachments = body.get("attachments") or []
+                if not message and not attachments:
+                    self._send_json({"error": "Provide a message or attach a photo, video, or voice clip."}, status=400)
+                    return
+                total_b64 = sum(len(str(a.get("dataBase64") or "")) for a in attachments if isinstance(a, dict))
+                if total_b64 > 25_000_000:
+                    self._send_json(
+                        {"error": "Attached media exceeds Vertex AI's ~18 MB inline request limit. Try a shorter clip or smaller image."},
+                        status=413,
+                    )
+                    return
+
+                owner_key = self._iap_user() or ws["user_id"] or ""
+                job_id, entry = _create_agent_job(owner_key)
+                parent_ctx = looker_oauth.get_request_context()
+                client_tools_enabled = bool(body.get("clientToolsEnabled"))
+                history_in = body.get("history") or []
+                canvas_state_in = body.get("canvasState") or {}
+                model_in = body.get("model")
+                ws_snap = dict(ws)
+
+                def _worker():
+                    looker_oauth.set_request_context(
+                        parent_ctx.get("access_token"),
+                        parent_ctx.get("user"),
+                        auth_mode=parent_ctx.get("auth_mode") or "oauth",
+                        sid=parent_ctx.get("sid") or "",
+                    )
+                    try:
+                        app_path_w: Path | None = None
+                        src_before_w = ""
+                        if slug:
+                            cand = resolve_app_path(slug, apps_dir=ws_snap["apps_dir"])
+                            if cand.is_file():
+                                app_path_w = cand
+                                src_before_w = cand.read_text(encoding="utf-8")
+
+                        use_client_bridge = (
+                            client_tools_enabled
+                            and not parent_ctx.get("access_token")
+                            and not has_api3_creds()
+                        )
+                        if use_client_bridge:
+                            client_api_fn = _make_client_tool_looker_api(entry)
+                            job_explorer = lambda model=None, explore=None, probe_fields=None, search=None: (
+                                looker_oauth.explore_looker_model_via_api(
+                                    client_api_fn,
+                                    model=model,
+                                    explore=explore,
+                                    search=search,
+                                    probe_fields=probe_fields,
+                                )
+                            )
+                            job_verifier = lambda p: looker_oauth.verify_app_oauth(p, client_api_fn)
+                        else:
+                            job_explorer = run_explore_active
+                            job_verifier = run_verify_active
+
+                        def _on_prog(ev: dict[str, Any]):
+                            _update_agent_job(
+                                entry,
+                                phase=ev.get("phase") or "running",
+                                statusText=ev.get("statusText") or "",
+                                activeTool=ev.get("activeTool") or "",
+                                toolEvents=ev.get("toolEvents") or [],
+                            )
+
+                        res = agent_engine.run_agent_turn(
+                            message=message,
+                            history=history_in,
+                            app_path=app_path_w,
+                            canvas_state=canvas_state_in,
+                            model_id=model_in,
+                            attachments=attachments,
+                            apps_dir=ws_snap["apps_dir"],
+                            templates_dir=ws_snap["templates_dir"],
+                            skills_dir=ws_snap["skills_dir"],
+                            custom_viz_inspector=lambda vid="": inspect_custom_viz_details(
+                                vid, custom_viz_dir=ws_snap["custom_viz_dir"]
+                            ),
+                            github_preparer=lambda target_slug: _prepare_github_package(target_slug, ws_snap),
+                            model_explorer=job_explorer,
+                            app_verifier=job_verifier,
+                            on_before_write=(
+                                (lambda: push_undo_snapshot(slug, src_before_w, history_prefix=ws_snap["history_prefix"]))
+                                if app_path_w is not None
+                                else None
+                            ),
+                            on_progress=_on_prog,
+                        )
+                        final_slug = res.get("createdAppSlug") or slug
+                        final_app_summary = None
+                        if final_slug:
+                            final_path = resolve_app_path(final_slug, apps_dir=ws_snap["apps_dir"])
+                            if final_path.is_file():
+                                final_app_summary = build_app_summary(
+                                    final_slug, final_path, history_prefix=ws_snap["history_prefix"]
+                                )
+                        final_payload = {
+                            "ok": True,
+                            **res,
+                            "switchedSlug": res.get("createdAppSlug") or None,
+                            "apps": list_local_apps(apps_dir=ws_snap["apps_dir"]) if res.get("createdAppSlug") else None,
+                            "app": final_app_summary,
+                            "templates": (
+                                app_ops.list_templates(templates_dir=ws_snap["templates_dir"])
+                                if res.get("templatesChanged")
+                                else None
+                            ),
+                        }
+                        _update_agent_job(
+                            entry,
+                            status="done",
+                            phase="done",
+                            statusText="Done",
+                            activeTool="",
+                            pendingTool=None,
+                            toolEvents=res.get("toolEvents") or [],
+                            result=final_payload,
+                        )
+                    except looker_oauth.LookerOAuthRequiredError as exc:
+                        _update_agent_job(
+                            entry,
+                            status="error",
+                            phase="error",
+                            statusText="Looker sign-in required",
+                            pendingTool=None,
+                            error=str(exc),
+                            lookerAuthRequired=True,
+                        )
+                    except Exception as exc:
+                        _update_agent_job(
+                            entry,
+                            status="error",
+                            phase="error",
+                            statusText="Error",
+                            pendingTool=None,
+                            error=str(exc),
+                        )
+                    finally:
+                        looker_oauth.clear_request_context()
+
+                t = threading.Thread(target=_worker, name=f"agent-job-{job_id[:8]}", daemon=True)
+                t.start()
+                self._send_json({"ok": True, "jobId": job_id, "status": "running"})
+                return
+
+            if path == "/api/copilot/agent/chat-tool-result":
+                job_id = str(body.get("jobId") or "").strip()
+                call_id = str(body.get("callId") or "").strip()
+                if not (job_id and call_id):
+                    self._send_json({"error": "jobId and callId are required."}, status=400)
+                    return
+                owner_key = self._iap_user() or ws["user_id"] or ""
+                try:
+                    ok = _submit_agent_tool_result(job_id, call_id, owner_key, body)
+                except PermissionError as exc:
+                    self._send_json({"error": str(exc)}, status=403)
+                    return
+                if not ok:
+                    self._send_json({"error": "Agent job not found or expired."}, status=404)
+                    return
+                self._send_json({"ok": True})
+                return
+
+            # 8. Vertex AI Gemini Data Agent Chat (legacy synchronous endpoint kept for compatibility)
             if path == "/api/copilot/agent/chat":
                 slug = str(body.get("slug") or "").strip()
                 message = str(body.get("message") or "").strip()
@@ -2696,11 +3287,11 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
-            # 9. Verify App (pre-publish check — OAuth-native when signed in via OAuth or no API3 creds)
+            # 9. Verify App (supports `skipLooker: true` so Extension mode validates LookML via core40SDK)
             if path == "/api/copilot/verify":
                 slug = str(body.get("slug") or "")
                 app_path = resolve_app_path(slug, apps_dir=ws["apps_dir"])
-                ver = run_verify_active(app_path)
+                ver = run_verify_active(app_path, skip_looker=bool(body.get("skipLooker")))
                 self._send_json(ver)
                 return
 

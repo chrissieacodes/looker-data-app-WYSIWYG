@@ -451,82 +451,15 @@ def adopt_token_session(
         "user": user_info,
     }
     _save_session(sid, rec)
-    return {"sessionId": sid, "user": user_info, "extra": pkce.get("extra") or {}}
+    return {"sessionId": sid, "user": user_info}
 
 
-# ---------------------------------------------------------------------------
-# Cookie-Free Looker Extension OAuth Handoff (Multi-Instance Safe)
-# ---------------------------------------------------------------------------
-
-_ext_handoffs: dict[str, dict[str, Any]] = {}
-
-
-def _handoff_file(hid: str) -> Path | None:
-    d = _oauth_store_dir()
-    if not d:
-        return None
-    safe = re.sub(r"[^a-zA-Z0-9_-]", "", str(hid or ""))
-    return (d / f"handoff_{safe}.json") if safe else None
-
-
-def create_ext_handoff(iap_email: str = "") -> str:
-    hid = secrets.token_urlsafe(24)
-    now = time.time()
-    rec = {
-        "handoff_id": hid,
-        "iap_email": (iap_email or "").strip().lower(),
-        "created_at": now,
-        "ready": False,
-        "sessionId": "",
-        "user": None,
-    }
-    with _lock:
-        for k in [k for k, v in _ext_handoffs.items() if now - v.get("created_at", 0) > 600]:
-            _ext_handoffs.pop(k, None)
-        _ext_handoffs[hid] = rec
-    p = _handoff_file(hid)
-    if p:
-        try:
-            p.write_text(json.dumps(rec), encoding="utf-8")
-        except Exception:
-            pass
-    return hid
-
-
-def complete_ext_handoff(hid: str, session_id: str, user: dict[str, Any]) -> bool:
+def verify_ext_handoff(hid: str, caller_iap_email: str = "") -> bool:
+    """Confirm a pending Extension OAuth handoff exists, is not expired, and belongs to this caller."""
     if not hid:
         return False
     rec = None
-    with _lock:
-        rec = _ext_handoffs.get(hid)
     p = _handoff_file(hid)
-    if rec is None and p and p.is_file():
-        try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            rec = None
-    if not rec:
-        return False
-    rec["ready"] = True
-    rec["sessionId"] = session_id
-    rec["user"] = user
-    rec["completed_at"] = time.time()
-    with _lock:
-        _ext_handoffs[hid] = rec
-    if p:
-        try:
-            p.write_text(json.dumps(rec), encoding="utf-8")
-        except Exception:
-            pass
-    return True
-
-
-def poll_ext_handoff(hid: str, caller_iap_email: str = "") -> dict[str, Any]:
-    if not hid:
-        return {"ok": False, "expired": True}
-    rec = None
-    p = _handoff_file(hid)
-    # Prefer shared file on multi-instance Cloud Run so callback written on instance B is visible on instance A
     if p and p.is_file():
         try:
             rec = json.loads(p.read_text(encoding="utf-8"))
@@ -536,35 +469,12 @@ def poll_ext_handoff(hid: str, caller_iap_email: str = "") -> dict[str, Any]:
         with _lock:
             rec = _ext_handoffs.get(hid)
     if not rec or (time.time() - rec.get("created_at", 0)) > 600:
-        with _lock:
-            _ext_handoffs.pop(hid, None)
-        if p and p.is_file():
-            try:
-                p.unlink()
-            except Exception:
-                pass
-        return {"ok": False, "expired": True}
+        return False
     expected_email = (rec.get("iap_email") or "").strip().lower()
     actual_email = (caller_iap_email or "").strip().lower()
     if expected_email and actual_email and expected_email != actual_email:
-        raise PermissionError("OAuth handoff belongs to a different signed-in user.")
-    if not rec.get("ready"):
-        return {"ok": True, "ready": False}
-    # Single-use consumption once ready
-    result = {
-        "ok": True,
-        "ready": True,
-        "sessionId": rec.get("sessionId") or "",
-        "user": rec.get("user"),
-    }
-    with _lock:
-        _ext_handoffs.pop(hid, None)
-    if p and p.is_file():
-        try:
-            p.unlink()
-        except Exception:
-            pass
-    return result
+        return False
+    return True
 
 
 def get_valid_session(sid: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -669,6 +579,17 @@ def list_editable_folders(api_fn, user: dict[str, Any] | None = None) -> list[di
     return out
 
 
+SLIM_EXPLORE_FIELDS = (
+    "name,label,description,"
+    "fields(dimensions(name,label,label_short,view,view_label,type,hidden,dimension_group),"
+    "measures(name,label,label_short,view,view_label,type,hidden))"
+)
+
+SLIM_VERIFY_FIELDS = (
+    "fields(dimensions(name),measures(name),filters(name),parameters(name))"
+)
+
+
 def explore_looker_model_via_api(
     api_fn,
     model: str | None = None,
@@ -711,7 +632,8 @@ def explore_looker_model_via_api(
 
     qm = urllib.parse.quote(model, safe="")
     qe = urllib.parse.quote(explore, safe="")
-    raw = api_fn(f"/api/4.0/lookml_models/{qm}/explores/{qe}?fields=name,label,description,fields") or {}
+    qfields = urllib.parse.quote(SLIM_EXPLORE_FIELDS, safe=",()")
+    raw = api_fn(f"/api/4.0/lookml_models/{qm}/explores/{qe}?fields={qfields}") or {}
     fobj = raw.get("fields") or {}
     dims = [d for d in (fobj.get("dimensions") or []) if d and not d.get("hidden") and d.get("name")]
     meas = [m for m in (fobj.get("measures") or []) if m and not m.get("hidden") and m.get("name")]
@@ -747,7 +669,7 @@ def explore_looker_model_via_api(
     return {"ok": True, "returncode": 0, "output": "\n".join(out_lines)[:24000]}
 
 
-def verify_app_oauth(app_path: Path, api_fn) -> dict[str, Any]:
+def verify_app_oauth(app_path: Path, api_fn=None, *, skip_looker: bool = False) -> dict[str, Any]:
     """OAuth-native Data App verifier (works with ZERO `data-apps-config.json`):
       1. JavaScript ES module syntax check (`node --check`)
       2. `@toolkit-version` pin check against installed `VERSION`
@@ -800,46 +722,58 @@ def verify_app_oauth(app_path: Path, api_fn) -> dict[str, Any]:
     if not errors:
         notes.append("✓ Tile sandbox safety checks passed")
 
-    # 4. Validate every LookML query's model/explore/fields under this user's OAuth token
+    # 4. Validate every LookML query's model/explore/fields under this user's Looker permissions
     queries = app_ops.extract_app_queries(src)
     explore_fields_cache: dict[tuple[str, str], set[str]] = {}
     checked_q = 0
-    for q in queries:
-        mod, exp = q.get("model") or "", q.get("explore") or ""
-        fields = q.get("fields") or []
-        if not (mod and exp and fields):
-            continue
-        key = (mod, exp)
-        if key not in explore_fields_cache:
-            try:
-                qm = urllib.parse.quote(mod, safe="")
-                qe = urllib.parse.quote(exp, safe="")
-                raw = api_fn(f"/api/4.0/lookml_models/{qm}/explores/{qe}?fields=fields") or {}
-                fobj = raw.get("fields") or {}
-                valid_set: set[str] = set()
-                for grp in ("dimensions", "measures", "filters", "parameters"):
-                    for item in (fobj.get(grp) or []):
-                        if item and item.get("name"):
-                            valid_set.add(item["name"])
-                explore_fields_cache[key] = valid_set
-            except Exception as exc:
-                errors.append(f"LookML access check failed for {mod}.{exp}: {exc}")
-                explore_fields_cache[key] = set()
+    if not skip_looker and callable(api_fn):
+        qverify = urllib.parse.quote(SLIM_VERIFY_FIELDS, safe=",()")
+        for q in queries:
+            mod, exp = q.get("model") or "", q.get("explore") or ""
+            fields = q.get("fields") or []
+            if not (mod and exp and fields):
                 continue
-        valid = explore_fields_cache[key]
-        missing = [f for f in fields if valid and f not in valid]
-        if missing:
-            errors.append(f"Unknown or inaccessible LookML field(s) in '{q.get('title')}' ({mod}.{exp}): {', '.join(missing)}")
-        checked_q += 1
+            key = (mod, exp)
+            if key not in explore_fields_cache:
+                try:
+                    qm = urllib.parse.quote(mod, safe="")
+                    qe = urllib.parse.quote(exp, safe="")
+                    raw = api_fn(f"/api/4.0/lookml_models/{qm}/explores/{qe}?fields={qverify}") or {}
+                    fobj = raw.get("fields") or {}
+                    valid_set: set[str] = set()
+                    for grp in ("dimensions", "measures", "filters", "parameters"):
+                        for item in (fobj.get(grp) or []):
+                            if item and item.get("name"):
+                                valid_set.add(item["name"])
+                    explore_fields_cache[key] = valid_set
+                except Exception as exc:
+                    errors.append(f"LookML access check failed for {mod}.{exp}: {exc}")
+                    explore_fields_cache[key] = set()
+                    continue
+            valid = explore_fields_cache[key]
+            missing = [f for f in fields if valid and f not in valid]
+            if missing:
+                errors.append(f"Unknown or inaccessible LookML field(s) in '{q.get('title')}' ({mod}.{exp}): {', '.join(missing)}")
+            checked_q += 1
 
-    if checked_q and not errors:
-        notes.append(f"✓ Verified {checked_q} LookML quer{'y' if checked_q == 1 else 'ies'} under signed-in Looker user")
+        if checked_q and not errors:
+            notes.append(f"✓ Verified {checked_q} LookML quer{'y' if checked_q == 1 else 'ies'} under signed-in Looker user")
 
     out_lines = notes + [f"⚠ {w}" for w in warnings] + [f"✕ {e}" for e in errors]
     return {
         "ok": len(errors) == 0,
         "returncode": 0 if len(errors) == 0 else 1,
         "output": "\n".join(out_lines),
+        "queries": [
+            {
+                "title": q.get("title") or q.get("tileId") or "",
+                "model": q.get("model") or "",
+                "explore": q.get("explore") or "",
+                "fields": q.get("fields") or [],
+            }
+            for q in queries
+            if q.get("model") and q.get("explore") and q.get("fields")
+        ],
     }
 
 

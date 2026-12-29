@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import ssl
 import subprocess
@@ -21,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import app_ops
 
@@ -130,8 +131,12 @@ def call_vertex_generate(model_id: str, payload: dict[str, Any], timeout: int = 
     url = f"https://{host}/v1/projects/{project}/locations/{region}/publishers/google/models/{model_id}:generateContent"
     body = json.dumps(payload).encode("utf-8")
 
-    for attempt in (0, 1):
-        token = get_gcp_access_token(force=(attempt == 1))
+    max_attempts = 4
+    force_refresh = False
+    last_err: Exception | None = None
+    for attempt in range(max_attempts):
+        token = get_gcp_access_token(force=force_refresh)
+        force_refresh = False
         req = urllib.request.Request(
             url,
             data=body,
@@ -143,10 +148,23 @@ def call_vertex_generate(model_id: str, payload: dict[str, Any], timeout: int = 
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             err_txt = e.read().decode("utf-8", errors="replace")
-            if e.code == 401 and attempt == 0:
+            if e.code == 401 and attempt < max_attempts - 1:
+                force_refresh = True
+                continue
+            if e.code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
+                last_err = RuntimeError(f"Vertex AI HTTP {e.code} ({model_id}): {err_txt[:400]}")
+                delay = min(12.0, (2.0 ** attempt) * 1.5 + random.uniform(0.2, 0.9))
+                time.sleep(delay)
                 continue
             raise RuntimeError(f"Vertex AI HTTP {e.code} ({model_id}): {err_txt[:400]}") from e
-    raise RuntimeError("Vertex AI auth failed.")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = RuntimeError(f"Vertex AI connection/timeout error ({model_id}): {e}")
+            if attempt < max_attempts - 1:
+                delay = min(10.0, (2.0 ** attempt) * 1.2 + random.uniform(0.2, 0.7))
+                time.sleep(delay)
+                continue
+            raise last_err from e
+    raise last_err or RuntimeError("Vertex AI request failed.")
 
 
 def _load_skill_digest(skills_dir: Path | None = None) -> str:
@@ -420,6 +438,7 @@ def run_agent_turn(
     model_explorer=None,
     app_verifier=None,
     on_before_write=None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one complete Vertex AI Gemini tool-calling conversation turn against the live app.
 
@@ -898,8 +917,45 @@ def run_agent_turn(
     if model_cfg.get("thinkingLevel"):
         gen_cfg["thinkingConfig"] = {"thinkingLevel": model_cfg["thinkingLevel"]}
 
+    def _emit_progress(phase: str, status_text: str, step: int = 0, active_tool: str = ""):
+        if callable(on_progress):
+            try:
+                on_progress(
+                    {
+                        "phase": phase,
+                        "step": step,
+                        "statusText": status_text,
+                        "activeTool": active_tool,
+                        "toolEvents": list(tool_events),
+                    }
+                )
+            except Exception:
+                pass
+
+    running_labels = {
+        "read_app_source": "Reading current Data App code…",
+        "move_or_resize_tile": "Repositioning tile on canvas…",
+        "swap_tiles": "Swapping tiles…",
+        "style_or_delete_tile": "Updating tile styling…",
+        "convert_to_grid": "Converting layout to 96-column grid…",
+        "get_data_app_recipe": "Loading Looker Data Apps recipe…",
+        "explore_looker_model": "Exploring LookML models & fields…",
+        "inspect_looker_custom_viz": "Inspecting Looker Custom Visualization LookML…",
+        "create_new_data_app": "Building & verifying new Data App…",
+        "edit_app_code": "Updating & verifying Data App code…",
+        "componentize_tile_to_template": "Saving reusable component template…",
+        "manage_templates": "Checking saved templates…",
+        "propose_republish": "Verifying Data App for publish…",
+        "prepare_github_export": "Auditing Data App for GitHub export…",
+    }
+
     final_reply = ""
     for _step in range(12):
+        _emit_progress(
+            "thinking",
+            "Thinking & planning with Gemini…" if _step == 0 else "Synthesizing next step with Gemini…",
+            step=_step,
+        )
         payload = {
             "systemInstruction": system_instruction,
             "contents": contents,
@@ -928,6 +984,12 @@ def run_agent_turn(
             fname = fc.get("name", "")
             fargs = fc.get("args") or {}
             fid = fc.get("id")
+            _emit_progress(
+                "tool",
+                running_labels.get(fname, f"Running {fname}…"),
+                step=_step,
+                active_tool=fname,
+            )
             try:
                 result = _execute_tool(fname, fargs)
             except Exception as exc:
@@ -946,7 +1008,7 @@ def run_agent_turn(
                 "componentize_tile_to_template": f"Saved template",
                 "manage_templates": "Updated templates",
                 "propose_republish": "Verified for republish",
-                "prepare_github_export": "Audited & captured PNGs for GitHub",
+                "prepare_github_export": "Audited & prepared for GitHub",
                 "read_app_source": "Inspected app",
             }
             tool_events.append(
@@ -957,6 +1019,12 @@ def run_agent_turn(
                     "error": None if result.get("ok", True) else str(result.get("error", ""))[:120],
                 }
             )
+            _emit_progress(
+                "tool_done",
+                human_labels.get(fname, fname),
+                step=_step,
+                active_tool=fname,
+            )
             fr: dict[str, Any] = {"name": fname, "response": {"result": result}}
             if fid:
                 fr["id"] = fid
@@ -965,6 +1033,8 @@ def run_agent_turn(
         contents.append({"role": "user", "parts": response_parts})
     else:
         final_reply = "Completed updates — check the canvas!"
+
+    _emit_progress("done", "Completed", step=len(tool_events))
 
     return {
         "reply": final_reply,

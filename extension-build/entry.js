@@ -61,7 +61,9 @@ async function boot() {
   const inIframe = window.self !== window.top;
   if (inIframe) {
     try {
-      const extensionSDK = await connectExtensionHost();
+      // Raise Looker's Chatty RPC timeout from its 30s default to 180s so slow LookML
+      // explores, queries, and fallback proxy requests never time out prematurely.
+      const extensionSDK = await connectExtensionHost({ chattyTimeout: 180000 });
       const core40SDK = LookerExtensionSDK.createClient(extensionSDK);
 
       let backendUrl = '';

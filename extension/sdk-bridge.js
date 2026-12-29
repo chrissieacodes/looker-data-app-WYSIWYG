@@ -14,6 +14,9 @@
  *      - Calls the exact same Python backend directly over `fetch()`.
  */
 
+const SLIM_EXPLORE_FIELDS =
+  'name,label,fields(dimensions(name,label,label_short,view,view_label,type,hidden,dimension_group),measures(name,label,label_short,view,view_label,type,hidden))';
+
 export class CopilotSdkBridge {
   constructor() {
     this.mode = 'local';
@@ -34,6 +37,16 @@ export class CopilotSdkBridge {
     this.lookerAuthRequired = false;
     this.oauthUser = null;
     this._oauthPollTimer = null;
+    this._modelsCache = null;
+    this._exploreCache = new Map();
+  }
+
+  hasServerLookerSession() {
+    return Boolean(
+      this.lookerSessionId ||
+        this.status?.authMode === 'oauth' ||
+        this.status?.authMode === 'api3_local'
+    );
   }
 
   _decodeJwtExp(jwt) {
@@ -144,7 +157,9 @@ export class CopilotSdkBridge {
       });
 
       try {
-        this.lookerUser = await this.core40SDK.ok(this.core40SDK.me('id,display_name,email,role_ids'));
+        this.lookerUser = await this.core40SDK.ok(
+          this.core40SDK.me('id,display_name,email,role_ids,personal_folder_id,home_folder_id')
+        );
       } catch (_e) {
         this.lookerUser = null;
       }
@@ -181,13 +196,17 @@ export class CopilotSdkBridge {
           this.status = await this.request('/api/copilot/status');
           this.iapAuthRequired = false;
         } catch (err) {
-          this.googleIdToken = '';
-          this.googleIdTokenExp = 0;
-          await this._saveExtStorage('cp_google_id_token', '');
-          this.iapAuthRequired = true;
-          const e = new Error(err?.message || 'Google sign-in expired. Please sign in again.');
-          e.isIapAuthRequired = true;
-          throw e;
+          // Only clear cached Google ID token on genuine IAP auth errors, never on transient 5xx/timeouts.
+          if (err?.isIapAuthRequired || err?.status === 401 || err?.status === 403) {
+            this.googleIdToken = '';
+            this.googleIdTokenExp = 0;
+            await this._saveExtStorage('cp_google_id_token', '');
+            this.iapAuthRequired = true;
+            const e = new Error(err?.message || 'Google sign-in expired. Please sign in again.');
+            e.isIapAuthRequired = true;
+            throw e;
+          }
+          throw err;
         }
       } else {
         // Fallback when `copilot_google_oauth_client_id` is not set yet: avoid calling Looker's
@@ -219,7 +238,12 @@ export class CopilotSdkBridge {
     }
     this.previewToken = this.status?.previewToken || '';
     this.oauthUser = this.status?.lookerUser || null;
-    this.lookerAuthRequired = Boolean(this.status?.lookerAuthRequired);
+    // Inside Looker Extension, `core40SDK` already authenticates the signed-in Looker user
+    // for browsing models, previewing data, running queries, AND Vertex AI agent LookML tools.
+    // Never block Extension startup behind a second Looker OAuth login wall — only connect
+    // Looker OAuth on demand when publishing or importing Data Apps.
+    this.lookerAuthRequired =
+      this.mode === 'looker-extension' ? false : Boolean(this.status?.lookerAuthRequired);
     return {
       mode: this.mode,
       user: this.oauthUser || this.lookerUser,
@@ -236,17 +260,40 @@ export class CopilotSdkBridge {
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    const resp = await this.extensionSDK.oauth2Authenticate(
-      'https://accounts.google.com/o/oauth2/v2/auth',
-      {
-        client_id: this.googleOAuthClientId,
-        scope: 'openid email profile',
-        response_type: 'id_token',
-        nonce,
-        prompt: 'select_account',
-      },
-      'GET'
-    );
+    const oauthParams = {
+      client_id: this.googleOAuthClientId,
+      scope: 'openid email profile',
+      response_type: 'id_token',
+      nonce,
+    };
+    if (this.lookerUser?.email) {
+      // Auto-select the signed-in Looker user's Google account without forcing an account picker
+      oauthParams.login_hint = String(this.lookerUser.email).trim();
+    }
+    let resp;
+    try {
+      resp = await this.extensionSDK.oauth2Authenticate(
+        'https://accounts.google.com/o/oauth2/v2/auth',
+        oauthParams,
+        'GET'
+      );
+    } catch (firstErr) {
+      if (oauthParams.login_hint) {
+        resp = await this.extensionSDK.oauth2Authenticate(
+          'https://accounts.google.com/o/oauth2/v2/auth',
+          {
+            client_id: this.googleOAuthClientId,
+            scope: 'openid email profile',
+            response_type: 'id_token',
+            nonce,
+            prompt: 'select_account',
+          },
+          'GET'
+        );
+      } else {
+        throw firstErr;
+      }
+    }
     const idToken = String(resp?.id_token || '').trim();
     if (!idToken) {
       throw new Error('Google sign-in did not return an ID token. Check Authorized Redirect URI (/extensions/oauth2_redirect) on the Google OAuth client.');
@@ -273,11 +320,13 @@ export class CopilotSdkBridge {
       this.cancelLookerOAuthPoll();
       const started = await this.request('/auth/looker/ext-login-start', { method: 'POST', body: {} });
       const handoffId = String(started?.handoffId || '').trim();
-      const authorizeUrl = String(started?.authorizeUrl || '').trim();
-      if (!handoffId || !authorizeUrl) {
+      // Prefer `loginUrl` (`/auth/looker/login?handoff=...`) so Cloud Run IAP establishes a browser
+      // cookie BEFORE redirecting to Looker OAuth, preventing mid-callback IAP redirects.
+      const openUrl = String(started?.loginUrl || started?.authorizeUrl || '').trim();
+      if (!handoffId || !openUrl) {
         throw new Error('Backend did not return a Looker OAuth handoff URL. Redeploy Cloud Run with the latest backend.');
       }
-      this.openExternalUrl(authorizeUrl);
+      this.openExternalUrl(openUrl);
       if (typeof onOpened === 'function') onOpened();
 
       const deadline = Date.now() + 180000;
@@ -333,7 +382,45 @@ export class CopilotSdkBridge {
     await this._saveExtStorage('cp_looker_sid', '');
   }
 
-  listFolders() {
+  async listFolders() {
+    if (this.mode === 'looker-extension' && this.core40SDK) {
+      try {
+        const raw = await this.core40SDK.ok(
+          this.core40SDK.all_folders('id,name,parent_id,is_personal,is_personal_descendant,can')
+        );
+        const personalId = String(
+          this.lookerUser?.personal_folder_id || this.lookerUser?.home_folder_id || ''
+        );
+        const folders = (raw || [])
+          .filter((f) => f && f.id)
+          .map((f) => {
+            const fid = String(f.id);
+            const can = f.can || {};
+            const isMine = Boolean(personalId && fid === personalId);
+            if (!(isMine || can.edit_content || can.create)) return null;
+            if (f.is_personal && !isMine) return null;
+            return {
+              id: fid,
+              name: isMine ? 'My Folder (Personal)' : String(f.name || `Folder ${fid}`),
+              isPersonal: isMine,
+              parentId: String(f.parent_id || ''),
+            };
+          })
+          .filter(Boolean)
+          .sort((a, b) => (a.isPersonal !== b.isPersonal ? (a.isPersonal ? -1 : 1) : a.name.localeCompare(b.name)));
+        return {
+          ok: true,
+          folders,
+          user: {
+            id: String(this.lookerUser?.id || ''),
+            display_name: String(this.lookerUser?.display_name || this.lookerUser?.email || ''),
+            personal_folder_id: personalId,
+          },
+        };
+      } catch (_sdkErr) {
+        // Fallback to backend route if `all_folders` entitlement isn't deployed yet
+      }
+    }
     return this.request('/api/copilot/folders');
   }
 
@@ -446,12 +533,22 @@ export class CopilotSdkBridge {
         e.isLookerAuthRequired = true;
         this.lookerSessionId = '';
         await this._saveExtStorage('cp_looker_sid', '');
-        this.lookerAuthRequired = true;
+        if (this.mode !== 'looker-extension') {
+          this.lookerAuthRequired = true;
+        }
         if (typeof this.onLookerAuthRequired === 'function') this.onLookerAuthRequired();
         throw e;
       };
 
-      if (isNonJson) {
+      const isIapHtmlChallenge =
+        isNonJson &&
+        (resp?.status === 401 ||
+          resp?.status === 403 ||
+          resp?.status === 302 ||
+          respHeaders['x-goog-iap-generated-response'] === 'true' ||
+          (typeof rawBody === 'string' && rawBody.trim().startsWith('Invalid IAP')));
+
+      if (isIapHtmlChallenge) {
         await handleIapExpired(
           typeof rawBody === 'string' && rawBody.trim().startsWith('Invalid IAP')
             ? rawBody.trim().slice(0, 180)
@@ -461,7 +558,7 @@ export class CopilotSdkBridge {
 
       if (!resp?.ok) {
         if (data.lookerAuthRequired || respHeaders['x-copilot-auth-error'] === 'looker') {
-          await handleLookerExpired(data.error || data.message || 'Sign in with Looker to continue.');
+          await handleLookerExpired(data.error || data.message || 'Connect Looker to continue.');
         }
         // Looker's `fetchProxy` drops response bodies on non-2xx responses (`resp.body === undefined`).
         // Distinguish Cloud Run IAP 401 from Looker OAuth 401 cleanly!
@@ -474,7 +571,7 @@ export class CopilotSdkBridge {
             try {
               const probe = await this.request('/api/copilot/status', { _isAuthProbe: true });
               if (probe?.lookerAuthRequired) {
-                await handleLookerExpired('Sign in with Looker to continue.');
+                await handleLookerExpired('Connect Looker to continue.');
               }
             } catch (probeErr) {
               if (probeErr?.isIapAuthRequired) throw probeErr;
@@ -483,6 +580,12 @@ export class CopilotSdkBridge {
           await handleIapExpired('Authentication required. Please sign in again.');
         }
         const e = new Error(data.error || data.message || `Backend HTTP ${resp?.status || 'error'}`);
+        e.status = resp?.status || 0;
+        throw e;
+      }
+      if (isNonJson) {
+        const e = new Error(`Unexpected non-JSON backend response (HTTP ${resp?.status || 200}).`);
+        e.status = resp?.status || 0;
         throw e;
       }
       return data;
@@ -497,6 +600,7 @@ export class CopilotSdkBridge {
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (!ct.includes('application/json')) {
       const e = new Error(`Backend returned non-JSON response (HTTP ${res.status}) — Google IAP sign-in may be required.`);
+      e.status = res.status;
       if (res.status === 401 || res.status === 403 || res.type === 'opaqueredirect' || res.redirected) {
         e.isIapAuthRequired = true;
       }
@@ -505,6 +609,7 @@ export class CopilotSdkBridge {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const e = new Error(data.error || data.message || `HTTP ${res.status}`);
+      e.status = res.status;
       if (data.lookerAuthRequired || res.status === 401) {
         e.isLookerAuthRequired = Boolean(data.lookerAuthRequired);
         if (e.isLookerAuthRequired && typeof this.onLookerAuthRequired === 'function') {
@@ -625,6 +730,9 @@ export class CopilotSdkBridge {
 
   async listModels(force = false) {
     if (this.mode === 'looker-extension' && this.core40SDK) {
+      if (!force && this._modelsCache) {
+        return { models: this._modelsCache };
+      }
       const raw = await this.core40SDK.ok(
         this.core40SDK.all_lookml_models({ fields: 'name,label,explores' })
       );
@@ -639,32 +747,80 @@ export class CopilotSdkBridge {
         }))
         .filter((m) => m.explores.length > 0)
         .sort((a, b) => a.label.localeCompare(b.label));
+      this._modelsCache = models;
       return { models };
     }
     return this.request(`/api/copilot/models?refresh=${force ? '1' : '0'}`);
   }
 
-  async getModelFields(model, force = false) {
+  async getModelFields(model, force = false, exploreFilter = '') {
     if (this.mode === 'looker-extension' && this.core40SDK) {
       const { models } = await this.listModels(force);
       const mObj = (models || []).find((m) => m.name === model);
       if (!mObj) throw new Error(`LookML model '${model}' not found.`);
-      const targetExps = (mObj.explores || []).slice(0, 16);
-      const explores = (
-        await Promise.all(targetExps.map((e) => this.getExploreFields(model, e.name, force).catch(() => null)))
-      ).filter(Boolean);
-      return { model, label: mObj.label || model, totalExplores: (mObj.explores || []).length, explores };
+      let orderedExps = [...(mObj.explores || [])];
+      if (exploreFilter) {
+        const prio = orderedExps.filter((e) => e.name === exploreFilter);
+        const rest = orderedExps.filter((e) => e.name !== exploreFilter);
+        orderedExps = [...prio, ...rest];
+      }
+      const targetExps = orderedExps.slice(0, 16);
+      const explores = new Array(targetExps.length).fill(null);
+      let firstErr = null;
+      let cursor = 0;
+      const concurrency = Math.min(4, Math.max(1, targetExps.length));
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (cursor < targetExps.length) {
+            const idx = cursor++;
+            const exp = targetExps[idx];
+            try {
+              explores[idx] = await this.getExploreFields(model, exp.name, force);
+            } catch (err) {
+              if (!firstErr) firstErr = err;
+            }
+          }
+        })
+      );
+      const loaded = explores.filter(Boolean);
+      if (targetExps.length > 0 && loaded.length === 0 && firstErr) {
+        throw new Error(`Failed to load fields for '${model}': ${firstErr.message || firstErr}`);
+      }
+      return { model, label: mObj.label || model, totalExplores: orderedExps.length, explores: loaded };
     }
-    return this.request(
-      `/api/copilot/model-fields?model=${encodeURIComponent(model)}&refresh=${force ? '1' : '0'}`
-    );
+    const qs = new URLSearchParams({
+      model: String(model || ''),
+      refresh: force ? '1' : '0',
+    });
+    if (exploreFilter) qs.set('explore', String(exploreFilter));
+    return this.request(`/api/copilot/model-fields?${qs.toString()}`);
   }
 
   async getExploreFields(model, explore, force = false) {
     if (this.mode === 'looker-extension' && this.core40SDK) {
-      const raw = await this.core40SDK.ok(
-        this.core40SDK.lookml_model_explore(model, explore, 'name,label,fields')
-      );
+      const ck = `${model}::${explore}`;
+      if (!force && this._exploreCache.has(ck)) {
+        return this._exploreCache.get(ck);
+      }
+      let raw;
+      try {
+        // Looker SDK 4.0 takes a single request object `{ lookml_model_name, explore_name, fields }`!
+        raw = await this.core40SDK.ok(
+          this.core40SDK.lookml_model_explore({
+            lookml_model_name: model,
+            explore_name: explore,
+            fields: SLIM_EXPLORE_FIELDS,
+          })
+        );
+      } catch (_slimErr) {
+        raw = await this.core40SDK.ok(
+          this.core40SDK.lookml_model_explore({
+            lookml_model_name: model,
+            explore_name: explore,
+            fields: 'name,label,fields',
+          })
+        );
+      }
       const fobj = raw?.fields || {};
       const dimensions = (fobj.dimensions || [])
         .filter((d) => d && !d.hidden && d.name)
@@ -683,7 +839,9 @@ export class CopilotSdkBridge {
           viewLabel: m.view_label || m.view || '',
           type: String(m.type || 'number'),
         }));
-      return { model, name: explore, explore, label: raw?.label || explore, dimensions, measures };
+      const out = { model, name: explore, explore, label: raw?.label || explore, dimensions, measures };
+      this._exploreCache.set(ck, out);
+      return out;
     }
     return this.request(
       `/api/copilot/explore?model=${encodeURIComponent(model)}&explore=${encodeURIComponent(explore)}&refresh=${force ? '1' : '0'}`
@@ -772,12 +930,203 @@ export class CopilotSdkBridge {
     return this.request('/api/copilot/github/push', { method: 'POST', body: payload });
   }
 
-  verifyApp(slug) {
+  async verifyApp(slug) {
+    if (this.mode === 'looker-extension' && this.core40SDK && !this.hasServerLookerSession()) {
+      const ver = await this.request('/api/copilot/verify', {
+        method: 'POST',
+        body: { slug, skipLooker: true },
+      });
+      const queries = Array.isArray(ver?.queries) ? ver.queries : [];
+      if (!queries.length) return ver;
+      const errors = [];
+      const cache = new Map();
+      let checked = 0;
+      for (const q of queries) {
+        const mod = q.model || '';
+        const exp = q.explore || '';
+        const flds = q.fields || [];
+        if (!(mod && exp && flds.length)) continue;
+        const key = `${mod}::${exp}`;
+        if (!cache.has(key)) {
+          try {
+            const raw = await this.core40SDK.ok(
+              this.core40SDK.lookml_model_explore({
+                lookml_model_name: mod,
+                explore_name: exp,
+                fields: 'fields(dimensions(name),measures(name),filters(name),parameters(name))',
+              })
+            );
+            const fobj = raw?.fields || {};
+            const valid = new Set();
+            for (const grp of ['dimensions', 'measures', 'filters', 'parameters']) {
+              for (const it of fobj[grp] || []) {
+                if (it?.name) valid.add(it.name);
+              }
+            }
+            cache.set(key, valid);
+          } catch (err) {
+            errors.push(`LookML access check failed for ${mod}.${exp}: ${err?.message || err}`);
+            cache.set(key, new Set());
+            continue;
+          }
+        }
+        const valid = cache.get(key);
+        const missing = flds.filter((f) => valid.size > 0 && !valid.has(f));
+        if (missing.length) {
+          errors.push(`Unknown or inaccessible LookML field(s) in '${q.title}' (${mod}.${exp}): ${missing.join(', ')}`);
+        }
+        checked++;
+      }
+      const extraLines = [];
+      if (checked && !errors.length) {
+        extraLines.push(`✓ Verified ${checked} LookML quer${checked === 1 ? 'y' : 'ies'} under signed-in Looker user`);
+      }
+      for (const e of errors) extraLines.push(`✕ ${e}`);
+      const ok = Boolean(ver.ok) && errors.length === 0;
+      return {
+        ...ver,
+        ok,
+        returncode: ok ? 0 : 1,
+        output: [ver.output || '', ...extraLines].filter(Boolean).join('\n'),
+      };
+    }
     return this.request('/api/copilot/verify', { method: 'POST', body: { slug } });
   }
 
-  agentChat(payload) {
-    return this.request('/api/copilot/agent/chat', { method: 'POST', body: payload });
+  async _executeClientLookerTool(toolReq) {
+    if (!this.core40SDK) {
+      throw new Error('Looker Extension SDK is not available.');
+    }
+    const op = String(toolReq?.op || '');
+    if (op === 'all_lookml_models') {
+      return await this.core40SDK.ok(
+        this.core40SDK.all_lookml_models({ fields: toolReq.fields || 'name,label,explores' })
+      );
+    }
+    if (op === 'lookml_model_explore') {
+      try {
+        return await this.core40SDK.ok(
+          this.core40SDK.lookml_model_explore({
+            lookml_model_name: toolReq.model,
+            explore_name: toolReq.explore,
+            fields: toolReq.fields || SLIM_EXPLORE_FIELDS,
+          })
+        );
+      } catch (_slimErr) {
+        return await this.core40SDK.ok(
+          this.core40SDK.lookml_model_explore({
+            lookml_model_name: toolReq.model,
+            explore_name: toolReq.explore,
+            fields: 'name,label,fields',
+          })
+        );
+      }
+    }
+    if (op === 'run_inline_query') {
+      return await this.core40SDK.ok(
+        this.core40SDK.run_inline_query({
+          result_format: toolReq.result_format || 'json',
+          body: toolReq.body || {},
+        })
+      );
+    }
+    throw new Error(`Unsupported client Looker tool: ${op}`);
+  }
+
+  async agentChat(payload, { onProgress = null } = {}) {
+    const clientToolsEnabled = Boolean(this.mode === 'looker-extension' && this.core40SDK);
+    let started;
+    try {
+      started = await this.request('/api/copilot/agent/chat-start', {
+        method: 'POST',
+        body: { ...payload, clientToolsEnabled },
+      });
+    } catch (startErr) {
+      // Graceful fallback ONLY if talking to an older backend before async long-poll was deployed
+      if (startErr?.status === 404) {
+        return this.request('/api/copilot/agent/chat', { method: 'POST', body: payload });
+      }
+      throw startErr;
+    }
+
+    const jobId = String(started?.jobId || '').trim();
+    if (!jobId) {
+      throw new Error('Backend did not return an agent job ID.');
+    }
+
+    const deadline = Date.now() + 360000; // 6-minute overall ceiling across multi-turn agent builds
+    let sinceVer = 0;
+    let ackTool = '';
+    const handledTools = new Set();
+    let consecutiveErrors = 0;
+
+    while (Date.now() < deadline) {
+      let poll;
+      try {
+        const qs = new URLSearchParams({
+          job: jobId,
+          wait: '12',
+          since: String(sinceVer),
+        });
+        if (ackTool) qs.set('ackTool', ackTool);
+        poll = await this.request(`/api/copilot/agent/chat-poll?${qs.toString()}`);
+        consecutiveErrors = 0;
+      } catch (pollErr) {
+        if (pollErr?.isIapAuthRequired || pollErr?.isLookerAuthRequired || pollErr?.status === 404 || pollErr?.status === 403) {
+          throw pollErr;
+        }
+        consecutiveErrors++;
+        if (consecutiveErrors >= 3) {
+          throw pollErr;
+        }
+        await new Promise((r) => setTimeout(r, 1200 * consecutiveErrors));
+        continue;
+      }
+
+      if (typeof poll?.progressVersion === 'number' && poll.progressVersion > sinceVer) {
+        sinceVer = poll.progressVersion;
+      }
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({
+            statusText: poll?.statusText || '',
+            phase: poll?.phase || '',
+            activeTool: poll?.activeTool || '',
+            toolEvents: Array.isArray(poll?.toolEvents) ? poll.toolEvents : [],
+          });
+        } catch (_e) {}
+      }
+
+      // Reverse client-tool execution: run Looker `core40SDK` calls directly under the signed-in user!
+      const pt = poll?.pendingTool;
+      if (pt && pt.callId && !handledTools.has(pt.callId)) {
+        handledTools.add(pt.callId);
+        ackTool = pt.callId;
+        let toolRes;
+        try {
+          const data = await this._executeClientLookerTool(pt);
+          toolRes = { jobId, callId: pt.callId, ok: true, data };
+        } catch (toolErr) {
+          toolRes = { jobId, callId: pt.callId, ok: false, error: toolErr?.message || String(toolErr) };
+        }
+        await this.request('/api/copilot/agent/chat-tool-result', {
+          method: 'POST',
+          body: toolRes,
+        });
+        continue;
+      }
+
+      if (poll?.done) {
+        if (poll.status === 'error') {
+          const e = new Error(poll.error || 'Vertex AI agent failed.');
+          if (poll.lookerAuthRequired) e.isLookerAuthRequired = true;
+          throw e;
+        }
+        return poll.result || { ok: true, reply: 'Done.', toolEvents: poll.toolEvents || [] };
+      }
+    }
+
+    throw new Error('Agent request exceeded 6 minutes. Try breaking the request into smaller steps.');
   }
 
   republish(payload) {

@@ -45,6 +45,7 @@ application: data_app_copilot {
       "all_lookml_models",
       "lookml_model_explore",
       "run_inline_query",
+      "all_folders",
       "all_dashboards",
       "dashboard"
     ]

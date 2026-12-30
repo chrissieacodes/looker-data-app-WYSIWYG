@@ -1207,6 +1207,7 @@ def build_app_summary(slug: str, app_path: Path, history_prefix: str = "") -> di
         "sourceDashboardId": meta.get("looker-dashboard-id") or "",
         "lookerInstance": effective_instance_url,
         "layoutMode": "grid" if app_ops.has_grid_layout(src) else "fidelity",
+        "filters": app_ops.list_app_filters(src),
         "queries": app_queries,
         "sourceTiles": [
             {
@@ -3020,6 +3021,85 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
+            # 7b2. Simple Page Filter Add / Remove (reactive `<app-select>` + real Looker values!)
+            if path == "/api/copilot/add-filter":
+                slug = str(body.get("slug") or "").strip()
+                field = str(body.get("field") or "").strip()
+                if not slug or not field:
+                    self._send_json({"error": "slug and field are required."}, status=400)
+                    return
+                app_path = resolve_app_path(slug, apps_dir=ws["apps_dir"])
+                src = app_path.read_text(encoding="utf-8")
+                model = str(body.get("model") or "").strip()
+                explore = str(body.get("explore") or "").strip()
+                field_type = str(body.get("fieldType") or "string").strip()
+                init_opts = body.get("initialOptions")
+                if not isinstance(init_opts, list) or not init_opts:
+                    init_opts = []
+                    if model and explore and not field_type.lower().startswith("date"):
+                        try:
+                            rows = looker_api(
+                                "/api/4.0/queries/run/json",
+                                method="POST",
+                                payload={
+                                    "model": model,
+                                    "view": explore,
+                                    "fields": [field],
+                                    "sorts": [f"{field} asc"],
+                                    "limit": "60",
+                                },
+                                timeout=20,
+                            ) or []
+                            for r in rows:
+                                if isinstance(r, dict) and r.get(field) not in (None, ""):
+                                    init_opts.append(str(r[field]).strip())
+                        except Exception:
+                            # Browser `_cpLoadFilterOptions` also hydrates live values via core40SDK
+                            init_opts = []
+                new_src, finfo = app_ops.add_filter_to_source(
+                    src,
+                    field=field,
+                    label=str(body.get("label") or ""),
+                    model=model,
+                    explore=explore,
+                    field_type=field_type,
+                    initial_options=init_opts,
+                    default_value=str(body.get("defaultValue") or ""),
+                )
+                push_undo_snapshot(slug, src, history_prefix=ws["history_prefix"])
+                app_path.write_text(new_src, encoding="utf-8")
+                self._send_json(
+                    {
+                        "ok": True,
+                        "info": finfo,
+                        "requiresReload": True,
+                        "app": build_app_summary(slug, app_path, history_prefix=ws["history_prefix"]),
+                    }
+                )
+                return
+
+            if path == "/api/copilot/remove-filter":
+                slug = str(body.get("slug") or "").strip()
+                field = str(body.get("field") or "").strip()
+                if not slug or not field:
+                    self._send_json({"error": "slug and field are required."}, status=400)
+                    return
+                app_path = resolve_app_path(slug, apps_dir=ws["apps_dir"])
+                src = app_path.read_text(encoding="utf-8")
+                new_src, finfo = app_ops.remove_filter_from_source(src, field)
+                if finfo.get("removed"):
+                    push_undo_snapshot(slug, src, history_prefix=ws["history_prefix"])
+                    app_path.write_text(new_src, encoding="utf-8")
+                self._send_json(
+                    {
+                        "ok": True,
+                        "info": finfo,
+                        "requiresReload": bool(finfo.get("removed")),
+                        "app": build_app_summary(slug, app_path, history_prefix=ws["history_prefix"]),
+                    }
+                )
+                return
+
             # 7c. Custom Markdown Skills (paste markdown, toggle on/off)
             if path == "/api/copilot/skills":
                 rec = app_ops.save_user_skill(
@@ -3102,6 +3182,26 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                             and not parent_ctx.get("access_token")
                             and not has_api3_creds()
                         )
+                        def _make_filter_fetcher(api_fn_ref):
+                            def _fetch(mod: str, exp: str, fld: str) -> list[str]:
+                                rows = api_fn_ref(
+                                    "/api/4.0/queries/run/json",
+                                    method="POST",
+                                    payload={
+                                        "model": mod,
+                                        "view": exp,
+                                        "fields": [fld],
+                                        "sorts": [f"{fld} asc"],
+                                        "limit": "60",
+                                    },
+                                ) or []
+                                out_v: list[str] = []
+                                for r in rows:
+                                    if isinstance(r, dict) and r.get(fld) not in (None, ""):
+                                        out_v.append(str(r[fld]).strip())
+                                return out_v
+                            return _fetch
+
                         if use_client_bridge:
                             client_api_fn = _make_client_tool_looker_api(entry)
                             job_explorer = lambda model=None, explore=None, probe_fields=None, search=None: (
@@ -3114,9 +3214,11 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                                 )
                             )
                             job_verifier = lambda p: looker_oauth.verify_app_oauth(p, client_api_fn)
+                            job_filter_fetcher = _make_filter_fetcher(client_api_fn)
                         else:
                             job_explorer = run_explore_active
                             job_verifier = run_verify_active
+                            job_filter_fetcher = _make_filter_fetcher(looker_api)
 
                         def _on_prog(ev: dict[str, Any]):
                             _update_agent_job(
@@ -3143,6 +3245,7 @@ class CopilotHandler(http.server.BaseHTTPRequestHandler):
                             github_preparer=lambda target_slug: _prepare_github_package(target_slug, ws_snap),
                             model_explorer=job_explorer,
                             app_verifier=job_verifier,
+                            filter_values_fetcher=job_filter_fetcher,
                             on_before_write=(
                                 (lambda: push_undo_snapshot(slug, src_before_w, history_prefix=ws_snap["history_prefix"]))
                                 if app_path_w is not None

@@ -196,7 +196,7 @@ You work side-by-side with the human user: they can drag/move/recolor tiles dire
 CORE RULES (Looker Data Apps Toolkit v{tk_ver}):
 1. Single self-contained Lit ES module importing ONLY `/runtime/data-app.js` (Light DOM only — NO Shadow DOM, NO TypeScript decorators, NO `localStorage`, NO `onclick="..."`, NO `alert`/`confirm`, NO second local imports).
 2. Preserve top JSDoc header tags (`@title`, `@description`, `@toolkit-version {tk_ver}`, `@looker-dashboard-id`, `@looker-instance`, `@created-at`, `@created-by`).
-3. Always route filters through `this.getEffectiveFilters()` spreading `this.dashboardFilters` and `this.crossFilters`.
+3. Always route filters through `this.getEffectiveFilters()` spreading `this.dashboardFilters` and `this.crossFilters`. Whenever the user asks to add or remove a page filter (e.g. "add a region filter", "filter by date"), ALWAYS call `add_filter` / `remove_filter` with a verified LookML dimension from `explore_looker_model` instead of hand-editing filter dropdowns — `add_filter` automatically fetches real Looker values, wires reactive Lit properties, and binds every matching chart on the page!
 4. NEVER invent LookML field names — call `explore_looker_model` first before adding or changing LookML fields.
 5. Prefer fast, surgical canvas tools (`move_or_resize_tile`, `swap_tiles`, `style_or_delete_tile`) when the user asks for simple moves, swaps, renames, color tweaks, or deletions.
 6. Use `.da-grid` with `cell="x y w h"` (96 columns, 8px row pitch; KPI h=14 or h=20 with sparkline; charts h=36-40; grids h=40-44; flush adjacent tiles summing to 96) whenever in Grid Mode or converting to Grid. Preserve all tabs/navigation and custom render helpers!
@@ -293,7 +293,7 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "get_data_app_recipe",
-                "description": "Retrieve official Looker Data Apps visual pattern recipes using `skills/data-app-creator/tools/get-recipe.py` (e.g. line-trend, small-multiples, donut-with-constraint, treemap, funnel, gauge, dark-theme, grid-layout, metric-switcher, grid-heatmap).",
+                "description": "Retrieve official Looker Data Apps visual pattern recipes using `skills/data-app-creator/tools/get-recipe.py` (e.g. filter-dropdown, line-trend, small-multiples, donut-with-constraint, treemap, funnel, gauge, dark-theme, grid-layout, metric-switcher, grid-heatmap).",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -396,6 +396,33 @@ TOOL_DECLARATIONS = [
                 },
             },
             {
+                "name": "add_filter",
+                "description": "Add a working interactive page filter dropdown (`.da-filter-bar` + `<app-select>`) for a verified LookML dimension, automatically querying real distinct values from Looker (or date presets for date dimensions) and wiring all matching charts/KPIs/tables on the page.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "field": {"type": "STRING", "description": "Verified LookML dimension name (e.g. 'orders.region', 'orders.created_date')"},
+                        "label": {"type": "STRING", "description": "Optional human-friendly filter label (e.g. 'Region', 'Date Range')"},
+                        "model": {"type": "STRING", "description": "Optional LookML model name (defaults to page primary model)"},
+                        "explore": {"type": "STRING", "description": "Optional LookML explore name (defaults to page primary explore)"},
+                        "field_type": {"type": "STRING", "description": "Optional field type ('string', 'date', 'number')"},
+                        "default_value": {"type": "STRING", "description": "Optional Looker filter default (leave empty for All)"},
+                    },
+                    "required": ["field"],
+                },
+            },
+            {
+                "name": "remove_filter",
+                "description": "Remove an existing page filter dropdown by its LookML dimension field name.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "field": {"type": "STRING", "description": "LookML dimension name to remove (e.g. 'orders.region')"},
+                    },
+                    "required": ["field"],
+                },
+            },
+            {
                 "name": "propose_republish",
                 "description": "Verify the current Data App with `verify-app.py` and present a Human-In-The-Loop confirmation button to republish back to the Looker data app it came from (NEVER publishes autonomously).",
                 "parameters": {
@@ -437,6 +464,7 @@ def run_agent_turn(
     github_preparer=None,
     model_explorer=None,
     app_verifier=None,
+    filter_values_fetcher=None,
     on_before_write=None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -490,7 +518,7 @@ def run_agent_turn(
         src = active_app_path.read_text(encoding="utf-8") if has_app else ""
         meta = app_ops.parse_app_header(src) if has_app else {}
 
-        if name in ("read_app_source", "move_or_resize_tile", "swap_tiles", "style_or_delete_tile", "convert_to_grid", "edit_app_code", "propose_republish", "prepare_github_export") and not has_app:
+        if name in ("read_app_source", "move_or_resize_tile", "swap_tiles", "style_or_delete_tile", "add_filter", "remove_filter", "convert_to_grid", "edit_app_code", "propose_republish", "prepare_github_export") and not has_app:
             return {
                 "ok": False,
                 "error": "No active Data App is open yet (blank workspace). Use `explore_looker_model` and `create_new_data_app` to create one first.",
@@ -562,6 +590,48 @@ def run_agent_turn(
             if working != src:
                 _write_app(working, reload_needed=False)
             return {"ok": True, "tile": tile_name, "shape": args.get("shape")}
+
+        if name == "add_filter":
+            fld = str(args.get("field") or "").strip()
+            mod = str(args.get("model") or "").strip()
+            exp = str(args.get("explore") or "").strip()
+            ft = str(args.get("field_type") or "string").strip()
+            page_srcs = app_ops.detect_page_sources(src)
+            eff_mod = mod or (page_srcs[0]["model"] if page_srcs else meta.get("looker_model") or "")
+            eff_exp = exp or (page_srcs[0]["explore"] if page_srcs else meta.get("explore") or "")
+            init_opts: list[Any] = []
+            if callable(filter_values_fetcher) and eff_mod and eff_exp and not ft.lower().startswith("date"):
+                try:
+                    init_opts = filter_values_fetcher(eff_mod, eff_exp, fld) or []
+                except Exception:
+                    init_opts = []
+            new_src, finfo = app_ops.add_filter_to_source(
+                src,
+                field=fld,
+                label=str(args.get("label") or ""),
+                model=eff_mod,
+                explore=eff_exp,
+                field_type=ft,
+                initial_options=init_opts,
+                default_value=str(args.get("default_value") or ""),
+            )
+            _write_app(new_src, reload_needed=True)
+            ver = _verify_app(active_app_path)
+            return {
+                "ok": ver["ok"],
+                "filter": finfo["filter"],
+                "wiredTiles": finfo["wiredTiles"],
+                "optionCount": len(finfo["filter"].get("options") or []),
+                "verify_ok": ver["ok"],
+                "verify_output": ver["output"][-1000:] if not ver["ok"] else "Passed",
+            }
+
+        if name == "remove_filter":
+            fld = str(args.get("field") or "").strip()
+            new_src, finfo = app_ops.remove_filter_from_source(src, fld)
+            if finfo.get("removed"):
+                _write_app(new_src, reload_needed=True)
+            return {"ok": True, **finfo}
 
         if name == "inspect_looker_custom_viz":
             vid = str(args.get("viz_id") or "").strip()
@@ -937,6 +1007,8 @@ def run_agent_turn(
         "move_or_resize_tile": "Repositioning tile on canvas…",
         "swap_tiles": "Swapping tiles…",
         "style_or_delete_tile": "Updating tile styling…",
+        "add_filter": "Adding live Looker filter & wiring charts…",
+        "remove_filter": "Removing page filter…",
         "convert_to_grid": "Converting layout to 96-column grid…",
         "get_data_app_recipe": "Loading Looker Data Apps recipe…",
         "explore_looker_model": "Exploring LookML models & fields…",
@@ -999,6 +1071,8 @@ def run_agent_turn(
                 "move_or_resize_tile": f"Moved {result.get('tile') or 'tile'}",
                 "swap_tiles": "Swapped tiles",
                 "style_or_delete_tile": f"Removed {result.get('deleted')}" if result.get("deleted") else f"Updated {result.get('tile') or 'tile'}",
+                "add_filter": f"Added {(result.get('filter') or {}).get('label') or 'page'} filter",
+                "remove_filter": "Removed filter",
                 "convert_to_grid": "Converted to Grid",
                 "get_data_app_recipe": "Loaded Data Apps recipe",
                 "explore_looker_model": "Explored LookML data",

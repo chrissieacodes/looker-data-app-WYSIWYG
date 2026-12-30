@@ -591,6 +591,87 @@ export class DataAppCopilot extends HTMLElement {
     }
   }
 
+  async handleAddPageFilter({ field, label = '', model = '', explore = '', fieldType = 'string' } = {}) {
+    if (!this.state.currentSlug || !field) return;
+    const db = this.state.dataBuilder;
+    if (db.busy) return;
+    const effModel = model || db.activeModel || this.state.currentApp?.lookerModel || '';
+    const effExplore =
+      explore ||
+      db.activeExplore ||
+      db.selectedExplore ||
+      this._computeCompatibleExplores(effModel)[0]?.name ||
+      this.state.currentApp?.explore ||
+      '';
+    db.busy = true;
+    this.render();
+    try {
+      // Pre-populate real distinct values via Looker SDK / query runner (zero made-up values!)
+      let initialOptions = [];
+      const isDate =
+        String(fieldType || '').toLowerCase().startsWith('date') ||
+        /(_date|_month|_year|_week|_quarter|_time)$/i.test(field);
+      if (!isDate && effModel && effExplore) {
+        try {
+          const rows = await this.sdk.previewData({
+            model: effModel,
+            explore: effExplore,
+            fields: [field],
+            sorts: [`${field} asc`],
+            limit: 60,
+          });
+          const seen = new Set();
+          for (const r of rows || []) {
+            const raw = r ? r[field] : null;
+            if (raw === null || raw === undefined) continue;
+            const s = String(raw).trim();
+            if (!s || seen.has(s)) continue;
+            seen.add(s);
+            initialOptions.push(s);
+          }
+        } catch (_qErr) {
+          // `_cpLoadFilterOptions` in the Data App also fetches live options on mount
+        }
+      }
+      const res = await this.sdk.addFilter({
+        slug: this.state.currentSlug,
+        field,
+        label,
+        model: effModel,
+        explore: effExplore,
+        fieldType: isDate ? 'date' : fieldType,
+        initialOptions,
+      });
+      if (res.app) this.state.currentApp = res.app;
+      this.showToast(
+        `Added "${res.info?.filter?.label || label || field}" filter${
+          initialOptions.length ? ` (${initialOptions.length} live values)` : ''
+        }`,
+        'success'
+      );
+      this.reloadFrame();
+      this.render();
+    } catch (err) {
+      this.showToast(`Could not add filter: ${err.message}`, 'error');
+    } finally {
+      db.busy = false;
+      this.render();
+    }
+  }
+
+  async handleRemovePageFilter(field) {
+    if (!this.state.currentSlug || !field) return;
+    try {
+      const res = await this.sdk.removeFilter(this.state.currentSlug, field);
+      if (res.app) this.state.currentApp = res.app;
+      this.showToast('Removed page filter', 'info');
+      if (res.requiresReload) this.reloadFrame();
+      this.render();
+    } catch (err) {
+      this.showToast(`Could not remove filter: ${err.message}`, 'error');
+    }
+  }
+
   async handleBuildCustomVizWithAgent() {
     const db = this.state.dataBuilder;
     const viz = (this.state.customVisualizations || []).find((v) => v.id === db.customVizId);
@@ -5893,6 +5974,59 @@ export class DataAppCopilot extends HTMLElement {
             : ''
         }
 
+        ${
+          this.state.currentSlug
+            ? (() => {
+                const pageFilters = this.state.currentApp?.filters || [];
+                const activeFilterFields = new Set(pageFilters.map((pf) => pf.field));
+                const dimChoices = allDims.filter((d) => !activeFilterFields.has(d.name)).slice(0, 150);
+                return `<div class="cp-data-card">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                    <span class="cp-sec-label">Page Filters (${pageFilters.length})</span>
+                    <span style="font-size:10.5px;color:#64748b;">Slices all matching charts</span>
+                  </div>
+                  ${
+                    pageFilters.length
+                      ? `<div class="cp-src-pills">
+                           ${pageFilters
+                             .map(
+                               (pf) =>
+                                 `<span class="cp-src-pill sub active" style="display:inline-flex;align-items:center;gap:5px;cursor:default;">
+                                    <span>${esc(pf.label || pf.field)}</span>
+                                    <button type="button" class="cp-rm-filter-btn" data-rm-filter="${esc(
+                                      pf.field
+                                    )}" title="Remove ${esc(pf.label || pf.field)} filter" style="border:none;background:transparent;color:inherit;cursor:pointer;padding:0 1px;font-weight:700;line-height:1;">×</button>
+                                  </span>`
+                             )
+                             .join('')}
+                         </div>`
+                      : ''
+                  }
+                  <div style="display:flex;gap:5px;align-items:center;">
+                    <select id="cp-quick-filter-sel" class="cp-sel-input" style="flex:1;height:28px;font-size:11.5px;" ${
+                      !dimChoices.length || db.busy ? 'disabled' : ''
+                    }>
+                      <option value="">${
+                        dimChoices.length ? 'Choose a dimension to filter…' : 'Load a model to add filters…'
+                      }</option>
+                      ${dimChoices
+                        .map(
+                          (d) =>
+                            `<option value="${esc(d.name)}" data-label="${esc(d.label)}" data-explore="${esc(
+                              d.explore || ''
+                            )}" data-type="${esc(d.type || 'string')}">${esc(d.label)} (${esc(d.name)})</option>`
+                        )
+                        .join('')}
+                    </select>
+                    <button id="cp-quick-filter-add" class="cp-mini-btn cp-mini-indigo" style="height:28px;padding:0 10px;white-space:nowrap;" ${
+                      !dimChoices.length || db.busy ? 'disabled' : ''
+                    }>+ Filter</button>
+                  </div>
+                </div>`;
+              })()
+            : ''
+        }
+
         <div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
             <span class="cp-sec-label">Charts (Drag onto Canvas)</span>
@@ -8195,6 +8329,25 @@ export class DataAppCopilot extends HTMLElement {
         db.showVizLookml = false;
         this.render();
       })
+    );
+    this.querySelector('#cp-quick-filter-add')?.addEventListener('click', () => {
+      const sel = this.querySelector('#cp-quick-filter-sel');
+      const opt = sel?.selectedOptions?.[0];
+      const field = sel?.value || '';
+      if (!field) {
+        this.showToast('Pick a dimension from the dropdown first.', 'info');
+        return;
+      }
+      this.handleAddPageFilter({
+        field,
+        label: opt?.dataset?.label || '',
+        model: this.state.dataBuilder.activeModel || '',
+        explore: opt?.dataset?.explore || this.state.dataBuilder.activeExplore || '',
+        fieldType: opt?.dataset?.type || 'string',
+      });
+    });
+    this.querySelectorAll('.cp-rm-filter-btn[data-rm-filter]').forEach((btn) =>
+      btn.addEventListener('click', () => this.handleRemovePageFilter(btn.dataset.rmFilter))
     );
     this.querySelector('#cp-paste-viz-btn')?.addEventListener('click', () => {
       const db = this.state.dataBuilder;

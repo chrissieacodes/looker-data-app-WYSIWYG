@@ -852,6 +852,14 @@ export class CopilotSdkBridge {
     return this.request('/api/copilot/add-tile', { method: 'POST', body: payload });
   }
 
+  addFilter(payload) {
+    return this.request('/api/copilot/add-filter', { method: 'POST', body: payload });
+  }
+
+  removeFilter(slug, field) {
+    return this.request('/api/copilot/remove-filter', { method: 'POST', body: { slug, field } });
+  }
+
   async previewData({ model, explore, fields, filters = {}, sorts = [], limit = 50 }) {
     const body = {
       model,

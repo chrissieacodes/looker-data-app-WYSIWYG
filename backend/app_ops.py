@@ -3712,3 +3712,441 @@ def run_publish_app(
         "dashboardId": url_match.group(1) if url_match else dashboard_id,
         "errorEnvelope": envelope,
     }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Managed Page Filter Engine (`<app-select>` + `.da-filter-bar`)
+# ---------------------------------------------------------------------------
+
+_CP_FILTERS_RE = re.compile(
+    r"/\*\s*CP_FILTERS_START\s*\*/[\s\S]*?const\s+__CP_FILTERS__\s*=\s*(\[[\s\S]*?\]);[\s\S]*?/\*\s*CP_FILTERS_END\s*\*/"
+)
+_CP_FILTER_METHODS_RE = re.compile(
+    r"/\*\s*CP_FILTER_METHODS_START\s*\*/[\s\S]*?/\*\s*CP_FILTER_METHODS_END\s*\*/"
+)
+
+DATE_FILTER_PRESETS: list[dict[str, str]] = [
+    {"value": "", "label": "All Time"},
+    {"value": "7 days", "label": "Last 7 Days"},
+    {"value": "30 days", "label": "Last 30 Days"},
+    {"value": "90 days", "label": "Last 90 Days"},
+    {"value": "12 months", "label": "Last 12 Months"},
+    {"value": "this year", "label": "This Year"},
+    {"value": "last year", "label": "Last Year"},
+]
+
+
+def list_app_filters(source: str) -> list[dict[str, Any]]:
+    """Return all Copilot-managed page filters declared in `app.js`."""
+    m = _CP_FILTERS_RE.search(source or "")
+    if not m:
+        return []
+    try:
+        items = json.loads(m.group(1))
+        if isinstance(items, list):
+            return [it for it in items if isinstance(it, dict) and it.get("field")]
+    except Exception:
+        pass
+    return []
+
+
+def _render_cp_filters_const(filters: list[dict[str, Any]]) -> str:
+    return (
+        "/* CP_FILTERS_START */\n"
+        f"const __CP_FILTERS__ = {json.dumps(filters, indent=2)};\n"
+        "/* CP_FILTERS_END */"
+    )
+
+
+def _cp_filter_methods_block(*, include_connected_cb: bool) -> str:
+    conn_block = (
+        """  connectedCallback() {
+    super.connectedCallback();
+    this._cpLoadFilterOptions();
+  }
+
+"""
+        if include_connected_cb
+        else ""
+    )
+    return (
+        "  /* CP_FILTER_METHODS_START */\n"
+        + conn_block
+        + """  _cpInitFilters() {
+    const initVals = {};
+    const initOpts = {};
+    for (const f of __CP_FILTERS__) {
+      initVals[f.field] = String(f.defaultValue || '');
+      initOpts[f.field] = Array.isArray(f.options) ? f.options : [];
+    }
+    this.cpFilters = initVals;
+    this.cpFilterOptions = initOpts;
+  }
+
+  async _cpLoadFilterOptions() {
+    const runner = window.DataApps && window.DataApps.queryRunner;
+    if (typeof runner !== 'function') return;
+    for (const f of __CP_FILTERS__) {
+      if (!f.field || f.kind === 'date') continue;
+      const mod = f.model || this.lookerModel || '';
+      const exp = f.explore || this.explore || '';
+      if (!mod || !exp) continue;
+      try {
+        const rows = await runner({
+          model: mod,
+          view: exp,
+          fields: [f.field],
+          sorts: [`${f.field} asc`],
+          limit: '60',
+        });
+        const vals = [];
+        const seen = new Set();
+        for (const r of rows || []) {
+          const raw = r ? r[f.field] : null;
+          if (raw === null || raw === undefined) continue;
+          const s = String(raw).trim();
+          if (!s || seen.has(s)) continue;
+          seen.add(s);
+          vals.push({ value: s, label: s });
+        }
+        if (vals.length) {
+          this.cpFilterOptions = { ...(this.cpFilterOptions || {}), [f.field]: vals };
+        }
+      } catch (_err) {
+        // Keep pre-populated initial options on transient query failure
+      }
+    }
+  }
+
+  _cpMergeFilters(base = {}, opts = {}) {
+    const out = { ...(base || {}) };
+    const active = this.cpFilters || {};
+    for (const f of __CP_FILTERS__) {
+      const val = String(active[f.field] || '').trim();
+      if (!val || val.toLowerCase() === 'all') continue;
+      if (opts && opts.isTimeSeries && f.kind === 'date') continue;
+      out[f.field] = val;
+    }
+    return out;
+  }
+
+  getEffectiveFilters(local = {}, opts = {}) {
+    const base =
+      typeof this._cpOrigGetEffectiveFilters === 'function'
+        ? this._cpOrigGetEffectiveFilters(local, opts)
+        : { ...(this.dashboardFilters || {}), ...(this.crossFilters || {}), ...(local || {}) };
+    return this._cpMergeFilters(base, opts);
+  }
+
+  _cpSetFilter(field, rawVal) {
+    const val = rawVal === null || rawVal === undefined ? '' : String(rawVal);
+    this.cpFilters = { ...(this.cpFilters || {}), [field]: val };
+  }
+
+  _cpResetFilters() {
+    const next = {};
+    for (const f of __CP_FILTERS__) next[f.field] = '';
+    this.cpFilters = next;
+    if (typeof this.clearCrossFilters === 'function') this.clearCrossFilters();
+  }
+
+  _cpRenderFilterBar() {
+    if (!__CP_FILTERS__.length) return '';
+    const active = this.cpFilters || {};
+    const optMap = this.cpFilterOptions || {};
+    const hasActive = __CP_FILTERS__.some((f) => String(active[f.field] || '').trim() !== '');
+    return html`
+      <div class="da-filter-bar" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin:0 0 14px 0;">
+        ${__CP_FILTERS__.map((f) => {
+          const cur = String(active[f.field] || '');
+          const rawOpts = Array.isArray(optMap[f.field]) && optMap[f.field].length
+            ? optMap[f.field]
+            : (Array.isArray(f.options) ? f.options : []);
+          const opts = f.kind === 'date'
+            ? rawOpts
+            : [{ value: '', label: `All ${f.label || f.field}` }, ...rawOpts.map((o) => (typeof o === 'object' ? o : { value: String(o), label: String(o) }))];
+          return html`
+            <app-select
+              label=${f.label || f.field}
+              .value=${cur}
+              .options=${opts}
+              @change=${(e) => {
+                const v = e && e.detail && e.detail.value !== undefined ? e.detail.value : (e && e.target ? e.target.value : '');
+                this._cpSetFilter(f.field, v);
+              }}
+            ></app-select>
+          `;
+        })}
+        ${hasActive
+          ? html`<button
+              type="button"
+              style="height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--border-color,#cbd5e1);background:transparent;color:inherit;font-size:12px;font-weight:600;cursor:pointer;"
+              @click=${() => this._cpResetFilters()}
+            >Reset</button>`
+          : ''}
+      </div>
+    `;
+  }
+  /* CP_FILTER_METHODS_END */"""
+    )
+
+
+def _wire_tiles_for_filter(source: str, *, model: str, explore: str) -> tuple[str, int]:
+    """Ensure every matching `<app-chart>`, `<app-kpi>`, and `<app-grid>` on the page
+    reads `this.getEffectiveFilters()` so filter selections always update the visuals.
+    """
+    meta = parse_app_header(source)
+    page_sources = detect_page_sources(source)
+    default_model = page_sources[0]["model"] if page_sources else (meta.get("looker_model") or "")
+    default_explore = page_sources[0]["explore"] if page_sources else (meta.get("explore") or "")
+    spans = scan_source_tiles(source)
+    wired = 0
+    out = source
+
+    for sp in reversed(spans):
+        if sp["tag"] not in ("app-chart", "app-kpi", "app-grid"):
+            continue
+        t_mod = sp.get("model") or default_model
+        t_exp = sp.get("explore") or default_explore
+        if model and t_mod and t_mod != model:
+            continue
+        if explore and t_exp and t_exp != explore:
+            continue
+
+        open_tag = out[sp["start"] : sp["open_end"] + 1]
+        if "getEffectiveFilters" in open_tag:
+            continue
+
+        # Case 1: Hardcoded `filters: { ... }` inside `.query=${{ ... }}` -> wrap in getEffectiveFilters({ ... })
+        m_qfilt = re.search(r"(\bfilters\s*:\s*)(\{[^{}]*\})", open_tag)
+        if m_qfilt:
+            new_open = open_tag[: m_qfilt.start()] + f"{m_qfilt.group(1)}this.getEffectiveFilters({m_qfilt.group(2)})" + open_tag[m_qfilt.end() :]
+        else:
+            # Case 2: Static `.filters=${...}` -> normalize to `.filters=${this.getEffectiveFilters()}`
+            m_attr = re.search(r"\.filters\s*=\s*\$\{[^}]*\}", open_tag)
+            if m_attr:
+                new_open = open_tag[: m_attr.start()] + ".filters=${this.getEffectiveFilters()}" + open_tag[m_attr.end() :]
+            else:
+                # Case 3: No filters binding -> attach `.filters=${this.getEffectiveFilters()}` before `>`
+                if open_tag.endswith("/>"):
+                    new_open = open_tag[:-2].rstrip() + "\n            .filters=${this.getEffectiveFilters()} />"
+                else:
+                    new_open = open_tag[:-1].rstrip() + "\n            .filters=${this.getEffectiveFilters()}>"
+        if new_open != open_tag:
+            out = out[: sp["start"]] + new_open + out[sp["open_end"] + 1 :]
+            wired += 1
+
+    return out, wired
+
+
+def _ensure_filter_scaffolding(source: str, filters: list[dict[str, Any]]) -> str:
+    """Upsert `__CP_FILTERS__`, reactive `static properties`, constructor/connectedCallback hooks,
+    managed filter methods, and `${this._cpRenderFilterBar()}` cleanly in any DataApp class.
+    """
+    out = source
+    class_m = re.search(r"(?:export\s+)?class\s+[A-Za-z0-9_]+\s+extends\s+DataApp\s*\{", out)
+    if not class_m:
+        raise ValueError("Could not find a `class ... extends DataApp` definition in app.js.")
+
+    # 1. Upsert `__CP_FILTERS__` right above the DataApp class
+    const_block = _render_cp_filters_const(filters)
+    if _CP_FILTERS_RE.search(out):
+        out = _CP_FILTERS_RE.sub(lambda _m: const_block, out, count=1)
+    else:
+        out = out[: class_m.start()] + const_block + "\n\n" + out[class_m.start() :]
+
+    # Re-locate class start after edit
+    class_m = re.search(r"(?:export\s+)?class\s+[A-Za-z0-9_]+\s+extends\s+DataApp\s*\{", out)
+    assert class_m is not None
+    class_start = class_m.end()
+    class_tail = out[class_start:]
+
+    # 2. Ensure `cpFilters` & `cpFilterOptions` are declared in `static properties`
+    sp_m = re.search(r"static\s+properties\s*=\s*\{", class_tail)
+    if sp_m:
+        if "cpFilters" not in class_tail[sp_m.start() : sp_m.start() + 800]:
+            ins = class_start + sp_m.end()
+            out = out[:ins] + "\n    cpFilters: { type: Object },\n    cpFilterOptions: { type: Object }," + out[ins:]
+    else:
+        out = (
+            out[:class_start]
+            + "\n  static properties = {\n    cpFilters: { type: Object },\n    cpFilterOptions: { type: Object },\n  };\n"
+            + out[class_start:]
+        )
+
+    # 3. Ensure `constructor()` calls `this._cpInitFilters();`
+    class_m = re.search(r"(?:export\s+)?class\s+[A-Za-z0-9_]+\s+extends\s+DataApp\s*\{", out)
+    assert class_m is not None
+    class_start = class_m.end()
+    class_tail = out[class_start:]
+    if "_cpInitFilters()" not in class_tail:
+        ctor_m = re.search(r"constructor\s*\([^)]*\)\s*\{[\s\S]*?super\s*\([^)]*\)\s*;", class_tail)
+        if ctor_m:
+            ins = class_start + ctor_m.end()
+            out = out[:ins] + "\n    this._cpInitFilters();" + out[ins:]
+        else:
+            out = (
+                out[:class_start]
+                + "\n  constructor() {\n    super();\n    this._cpInitFilters();\n  }\n"
+                + out[class_start:]
+            )
+
+    # 4. Handle existing `connectedCallback()` vs injecting our own inside managed block
+    class_m = re.search(r"(?:export\s+)?class\s+[A-Za-z0-9_]+\s+extends\s+DataApp\s*\{", out)
+    assert class_m is not None
+    class_start = class_m.end()
+    tail_without_managed = _CP_FILTER_METHODS_RE.sub("", out[class_start:])
+    has_user_connected = bool(re.search(r"\bconnectedCallback\s*\(\s*\)\s*\{", tail_without_managed))
+    if has_user_connected and "_cpLoadFilterOptions()" not in tail_without_managed:
+        class_tail = out[class_start:]
+        cc_m = re.search(r"connectedCallback\s*\(\s*\)\s*\{[\s\S]*?super\.connectedCallback\s*\(\s*\)\s*;", class_tail)
+        if cc_m:
+            ins = class_start + cc_m.end()
+            out = out[:ins] + "\n    this._cpLoadFilterOptions();" + out[ins:]
+        else:
+            cc_open = re.search(r"connectedCallback\s*\(\s*\)\s*\{", class_tail)
+            if cc_open:
+                ins = class_start + cc_open.end()
+                out = out[:ins] + "\n    this._cpLoadFilterOptions();" + out[ins:]
+
+    # 5. If the user's class already has a custom `getEffectiveFilters(...) {` method definition,
+    #    preserve it as `_cpOrigGetEffectiveFilters(` (strictly matching definitions, never `this.getEffectiveFilters()` calls!).
+    class_m = re.search(r"(?:export\s+)?class\s+[A-Za-z0-9_]+\s+extends\s+DataApp\s*\{", out)
+    assert class_m is not None
+    class_start = class_m.end()
+    managed_m = _CP_FILTER_METHODS_RE.search(out, class_start)
+    search_before = out[class_start : managed_m.start()] if managed_m else out[class_start:]
+    search_after = out[managed_m.end() :] if managed_m else ""
+    orig_gef_before = re.search(r"(?<![A-Za-z0-9_.])getEffectiveFilters(\s*\([^)]*\)\s*\{)", search_before)
+    if orig_gef_before:
+        s_abs = class_start + orig_gef_before.start()
+        e_abs = class_start + orig_gef_before.end()
+        out = out[:s_abs] + f"_cpOrigGetEffectiveFilters{orig_gef_before.group(1)}" + out[e_abs:]
+    else:
+        orig_gef_after = re.search(r"(?<![A-Za-z0-9_.])getEffectiveFilters(\s*\([^)]*\)\s*\{)", search_after)
+        if orig_gef_after and managed_m:
+            s_abs = managed_m.end() + orig_gef_after.start()
+            e_abs = managed_m.end() + orig_gef_after.end()
+            out = out[:s_abs] + f"_cpOrigGetEffectiveFilters{orig_gef_after.group(1)}" + out[e_abs:]
+
+    # 6. Upsert managed filter methods block right before `render()`
+    methods_block = _cp_filter_methods_block(include_connected_cb=not has_user_connected)
+    if _CP_FILTER_METHODS_RE.search(out):
+        out = _CP_FILTER_METHODS_RE.sub(lambda _m: methods_block, out, count=1)
+    else:
+        class_m = re.search(r"(?:export\s+)?class\s+[A-Za-z0-9_]+\s+extends\s+DataApp\s*\{", out)
+        assert class_m is not None
+        rend_m = re.search(r"\n\s*render\s*\(\s*\)\s*\{", out[class_m.end() :])
+        if not rend_m:
+            raise ValueError("Could not find `render()` inside DataApp class.")
+        ins = class_m.end() + rend_m.start()
+        out = out[:ins] + "\n\n" + methods_block + out[ins:]
+
+    # 7. Inject `${this._cpRenderFilterBar()}` into `render()` once
+    if "_cpRenderFilterBar()" not in out[out.find("render()") :]:
+        rend_idx = out.find("render()")
+        if rend_idx < 0:
+            rm = re.search(r"\brender\s*\(\s*\)\s*\{", out)
+            rend_idx = rm.start() if rm else 0
+        rend_body = out[rend_idx:]
+        anchor = (
+            re.search(r"<div\s+class\s*=\s*['\"][^'\"]*\bda-tabs\b", rend_body)
+            or re.search(r"<div\s+class\s*=\s*['\"][^'\"]*\bda-grid\b", rend_body)
+            or re.search(r"<div\s+class\s*=\s*['\"][^'\"]*\bda-kpi-grid\b", rend_body)
+            or re.search(r"</header>", rend_body)
+        )
+        if anchor:
+            pos = rend_idx + (anchor.end() if anchor.group(0).startswith("</") else anchor.start())
+            out = out[:pos] + "\n        ${this._cpRenderFilterBar()}\n        " + out[pos:]
+        else:
+            # Fallback: right after first `return html\``
+            rh = re.search(r"return\s+html`", rend_body)
+            if rh:
+                pos = rend_idx + rh.end()
+                out = out[:pos] + "\n        ${this._cpRenderFilterBar()}\n" + out[pos:]
+
+    return out
+
+
+def add_filter_to_source(
+    source: str,
+    *,
+    field: str,
+    label: str = "",
+    model: str = "",
+    explore: str = "",
+    field_type: str = "string",
+    initial_options: list[Any] | None = None,
+    default_value: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Deterministically add or update a working reactive Looker filter dropdown on any Data App."""
+    clean_field = str(field or "").strip()
+    if not clean_field or "." not in clean_field:
+        raise ValueError("Provide a valid LookML dimension field (e.g. 'orders.region').")
+
+    meta = parse_app_header(source)
+    page_sources = detect_page_sources(source)
+    eff_model = str(model or "").strip() or (page_sources[0]["model"] if page_sources else meta.get("looker_model") or "")
+    eff_explore = str(explore or "").strip() or (page_sources[0]["explore"] if page_sources else meta.get("explore") or "")
+    clean_label = str(label or "").strip() or clean_field.split(".")[-1].replace("_", " ").title()
+    ft = str(field_type or "string").strip().lower()
+    is_date = ft.startswith("date") or ft in ("time", "timestamp") or any(
+        clean_field.lower().endswith(suf) for suf in ("_date", "_month", "_year", "_week", "_quarter", "_time")
+    )
+    kind = "date" if is_date else "string"
+
+    if kind == "date":
+        norm_opts: list[dict[str, str]] = list(DATE_FILTER_PRESETS)
+    else:
+        norm_opts = []
+        seen: set[str] = set()
+        for raw_o in (initial_options or [])[:60]:
+            if isinstance(raw_o, dict):
+                v = str(raw_o.get("value") or "").strip()
+                l = str(raw_o.get("label") or v).strip()
+            else:
+                v = str(raw_o or "").strip()
+                l = v
+            if not v or v.lower() == "all" or v in seen:
+                continue
+            seen.add(v)
+            norm_opts.append({"value": v, "label": l})
+
+    filters = list_app_filters(source)
+    new_entry = {
+        "field": clean_field,
+        "label": clean_label,
+        "model": eff_model,
+        "explore": eff_explore,
+        "kind": kind,
+        "defaultValue": str(default_value or "").strip(),
+        "options": norm_opts,
+    }
+    replaced = False
+    for idx, existing in enumerate(filters):
+        if existing.get("field") == clean_field:
+            filters[idx] = new_entry
+            replaced = True
+            break
+    if not replaced:
+        filters.append(new_entry)
+
+    updated = _ensure_filter_scaffolding(source, filters)
+    updated, wired_count = _wire_tiles_for_filter(updated, model=eff_model, explore=eff_explore)
+    return updated, {
+        "filter": new_entry,
+        "filters": filters,
+        "wiredTiles": wired_count,
+        "updated": replaced,
+    }
+
+
+def remove_filter_from_source(source: str, field: str) -> tuple[str, dict[str, Any]]:
+    """Remove a managed page filter cleanly by LookML field name."""
+    clean_field = str(field or "").strip()
+    filters = list_app_filters(source)
+    next_filters = [f for f in filters if f.get("field") != clean_field]
+    if len(next_filters) == len(filters):
+        return source, {"removed": False, "filters": filters}
+    updated = _ensure_filter_scaffolding(source, next_filters)
+    return updated, {"removed": True, "field": clean_field, "filters": next_filters}

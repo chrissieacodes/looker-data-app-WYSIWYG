@@ -2979,13 +2979,6 @@ def _parse_skill_md(path: Path) -> dict[str, Any]:
 def list_user_skills(skills_dir: Path | None = None) -> list[dict[str, Any]]:
     sdir = skills_dir or USER_SKILLS_DIR
     sdir.mkdir(parents=True, exist_ok=True)
-    # Seed default built-in starter skills into per-user dirs on first visit
-    if sdir != USER_SKILLS_DIR and not any(sdir.glob("*.md")) and USER_SKILLS_DIR.is_dir():
-        for src_md in USER_SKILLS_DIR.glob("*.md"):
-            try:
-                (sdir / src_md.name).write_text(src_md.read_text(encoding="utf-8"), encoding="utf-8")
-            except Exception:
-                pass
     items: list[dict[str, Any]] = []
     for p in sorted(sdir.glob("*.md"), key=lambda x: x.name.lower()):
         try:

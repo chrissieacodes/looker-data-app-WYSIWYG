@@ -13,6 +13,7 @@ looker-extension/
 # Build & runtime artifacts
 extension-build/node_modules/
 extension/bundle.js
+extension/bundle.readable.js
 __pycache__/
 *.pyc
 *.pyo
